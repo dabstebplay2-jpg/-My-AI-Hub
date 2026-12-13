@@ -1,0 +1,66 @@
+// @vitest-environment jsdom
+import {StrictMode} from 'react';
+import {act,cleanup,renderHook,waitFor} from '@testing-library/react';
+import {afterEach,beforeEach,expect,it,vi} from 'vitest';
+import {configureProviders,getProvider,type ProviderConfig} from '../config/providers';
+import {DEFAULT_SETTINGS,type AppSettings} from '../core/types';
+import {request} from '../core/native';
+import {useModelCatalog} from './useModelCatalog';
+import {initialCatalog,modelFromMetadata,writeCatalogCache} from '../core/model-catalog';
+vi.mock('../core/native',()=>({request:vi.fn()}));
+const settings=(keys:Record<string,string>={},customProviders:ProviderConfig[]=[]):AppSettings=>({...DEFAULT_SETTINGS,apiKeys:keys,customProviders});
+const calls=()=>vi.mocked(request).mock.calls.map(([url])=>String(url));
+beforeEach(()=>{localStorage.clear();configureProviders([]);vi.resetAllMocks();vi.mocked(request).mockImplementation(async url=>String(url).includes('/api/tags')?Response.json({models:[{name:'qwen:Q4',capabilities:['completion']}]}):Response.json({data:[{id:'anthropic/claude-same',name:'Claude Same',icon_provider_slug:'anthropic',type:'chat'},{id:'anthropic/claude-same',type:'chat'}]}));});
+afterEach(()=>{cleanup();configureProviders([]);});
+it('shows only Polza and actual Ollama models, adds direct catalogs independently, removes deleted keys and survives restart',async()=>{
+ const hook=renderHook(({value})=>useModelCatalog(value),{initialProps:{value:settings({polza:'polza-test-key'})}});
+ await waitFor(()=>expect(hook.result.current.catalogs.every(c=>c.status==='ready')).toBe(true));
+ expect(hook.result.current.catalogs.map(c=>c.id)).toEqual(['polza','ollama']);
+ expect(hook.result.current.catalogs[0].models).toHaveLength(1);
+ expect(hook.result.current.catalogs[0].models[0]).toMatchObject({providerId:'polza',modelId:'anthropic/claude-same'});
+ expect(calls()).toHaveLength(2);expect(calls().some(u=>u.includes('api.openai.com')||u.includes('api.anthropic.com'))).toBe(false);
+ hook.rerender({value:settings({polza:'polza-test-key',openai:'openai-test-key'})});
+ await waitFor(()=>expect(hook.result.current.catalogs.find(c=>c.id==='openai')?.status).toBe('ready'));
+ expect(calls()).toHaveLength(3);expect(hook.result.current.catalogs.map(c=>c.id)).toEqual(['polza','openai','ollama']);
+ const copies=hook.result.current.catalogs.filter(c=>c.id!=='ollama').map(c=>c.models[0]);
+ expect(copies[0].key).not.toBe(copies[1].key);expect(copies.map(m=>m.providerId)).toEqual(['polza','openai']);
+ hook.rerender({value:settings({polza:'polza-test-key',openai:'openai-test-key',anthropic:'anthropic-test-key'})});
+ await waitFor(()=>expect(hook.result.current.catalogs.find(c=>c.id==='anthropic')?.status).toBe('ready'));expect(calls()).toHaveLength(4);
+ expect(vi.mocked(request).mock.calls[3][1]?.headers).toHaveProperty('x-api-key','anthropic-test-key');
+ hook.rerender({value:settings({polza:'polza-test-key',anthropic:'anthropic-test-key'})});
+ expect(hook.result.current.catalogs.some(c=>c.id==='openai')).toBe(false);expect(calls()).toHaveLength(4);
+ const cache=localStorage.getItem('dabsteb-model-catalog-v2')!;expect(cache).not.toContain('test-key');
+ hook.unmount();
+ const restarted=renderHook(()=>useModelCatalog(settings({polza:'polza-test-key'})));
+ await waitFor(()=>expect(restarted.result.current.catalogs.every(c=>c.status==='ready')).toBe(true));
+ expect(restarted.result.current.catalogs.map(c=>c.id)).toEqual(['polza','ollama']);expect(restarted.result.current.catalogs[0].models).toHaveLength(1);
+});
+it('does not let a late response restore a removed connection or overwrite a newer key catalog',async()=>{
+ let resolveOld!:(r:Response)=>void;
+ vi.mocked(request).mockImplementationOnce(()=>new Promise(r=>{resolveOld=r;}));
+ const hook=renderHook(({value})=>useModelCatalog(value),{initialProps:{value:settings({polza:'old'})}});
+ hook.rerender({value:settings({polza:'new'})});
+ await waitFor(()=>expect(hook.result.current.catalogs[0].status).toBe('ready'));
+ await act(async()=>resolveOld(Response.json({data:[{id:'stale'}]})));
+ expect(hook.result.current.catalogs[0].models[0].modelId).toBe('anthropic/claude-same');
+ hook.rerender({value:settings()});expect(hook.result.current.catalogs.map(c=>c.id)).toEqual(['ollama']);
+ expect(localStorage.getItem('dabsteb-model-catalog-v2')).not.toContain('stale');
+});
+it('changes only the edited endpoint and never copies its old catalog to the new server',async()=>{
+ const custom:ProviderConfig={...getProvider('ollama'),id:'custom-server',name:'Private Ollama'};
+ configureProviders([custom]);
+ const hook=renderHook(({value})=>useModelCatalog(value),{initialProps:{value:settings({polza:'key'},[custom])}});
+ await waitFor(()=>expect(hook.result.current.catalogs.find(c=>c.id===custom.id)?.status).toBe('ready'));
+ const changed={...custom,endpoint:'http://other.test/v1/chat/completions',modelsEndpoint:'http://other.test/api/tags'};
+ configureProviders([changed]);vi.mocked(request).mockRejectedValueOnce(new Error('offline'));
+ hook.rerender({value:settings({polza:'key'},[changed])});
+ await waitFor(()=>expect(hook.result.current.catalogs.find(c=>c.id===custom.id)?.status).toBe('offline'));
+ expect(hook.result.current.catalogs.find(c=>c.id===custom.id)?.models).toEqual([]);expect(calls()).toHaveLength(4);
+});
+it('retains a cached Ollama catalog with an offline warning, and works under StrictMode',async()=>{
+ const local=getProvider('ollama');writeCatalogCache(local,{...initialCatalog(local),status:'ready',models:[modelFromMetadata(local,{id:'saved:Q4'})!]});
+ vi.mocked(request).mockRejectedValue(new Error('server offline'));
+ const hook=renderHook(()=>useModelCatalog(settings()),{wrapper:StrictMode});
+ await waitFor(()=>expect(hook.result.current.catalogs[0]?.status).toBe('offline'));
+ expect(hook.result.current.catalogs[0].error).toContain('Не удалось');expect(hook.result.current.catalogs[0].models[0]).toMatchObject({providerId:'ollama',source:'catalog',availability:'cached',modelId:'saved:Q4'});
+});

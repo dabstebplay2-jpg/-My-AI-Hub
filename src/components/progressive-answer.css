@@ -1,0 +1,10 @@
+.progressive-answer{margin-block:8px 16px;color:var(--text-primary,inherit);font-size:inherit}
+.progressive-answer .answer-intro{margin:8px 0 12px}
+.progressive-answer>details>summary{cursor:pointer;font-size:.85rem;color:var(--text-secondary,#8a939b);padding-block:8px}
+.answer-observation{padding:10px 0;border-bottom:1px solid var(--border-color,rgba(128,128,128,.18))}
+.answer-observation>strong{font-size:.86rem;font-weight:600}
+.answer-observation p{margin:.5em 0;line-height:1.65}
+.answer-observation details{font-size:.85rem;color:var(--text-secondary,#8a939b)}
+.answer-draft{margin-block:14px;line-height:1.7}
+.answer-draft>small,.answer-revision{color:var(--text-secondary,#8a939b);font-size:.8rem}
+.answer-draft p{margin-block:.6em}
