@@ -1,5 +1,5 @@
 import { memo,useMemo,useState } from 'react';
-import { Check, Code2, Copy, Edit2, FileText, GitBranch, RotateCcw, Sparkles, X } from 'lucide-react';
+import { Check,Code2,Copy,Edit2,FileText,GitBranch,RotateCcw,X } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import rehypeHighlight from 'rehype-highlight';
@@ -7,22 +7,22 @@ import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import { motion } from 'framer-motion';
 import type { Attachment } from '../core/providers/openai-compatible';
-import type { ActivityStep, Source } from '../core/types';
-import { openWebUrl, safeWebUrl } from '../core/native';
+import type { ActivityStep,Source } from '../core/types';
+import { openWebUrl,safeWebUrl } from '../core/native';
 import { SearchSources } from './SearchSources';
-import {ResearchFrame,SafeMedia} from './research/ResearchPanel';
-import type {ResearchReport} from '../core/research/types';
-import {extractUIBlocks,type UIValues} from '../core/dynamic-ui';
-import {DynamicUI} from './DynamicUI';
-import {Daba} from './Brand';
-import {ResponseAsset} from './ResponseAsset';
-import {responseAssets,imageData,type ResponseAsset as Asset} from '../core/response-assets';
-import {ProgressiveAnswer} from './ProgressiveAnswer';
-import {assembleResponse} from '../core/response-document';
-import {StableResponseBlock} from './ResponseDocumentView';
-import type {AnswerProgress} from '../core/answer-progress';
-import {canonicalPublic} from '../core/research/ranking';
-import {remarkNonemptyLists} from '../core/response-markdown';
+import { ResearchFrame } from './research/ResearchPanel';
+import type { ResearchReport } from '../core/research/types';
+import { type UIValues } from '../core/dynamic-ui';
+import { DynamicUI } from './DynamicUI';
+import { Daba } from './Brand';
+import { ResponseAsset } from './ResponseAsset';
+import { imageData,type ResponseAsset as Asset } from '../core/response-assets';
+import { ProgressiveAnswer } from './ProgressiveAnswer';
+import { assembleResponse } from '../core/response-document';
+import { StableResponseBlock } from './ResponseDocumentView';
+import type { AnswerProgress } from '../core/answer-progress';
+import { canonicalPublic } from '../core/research/ranking';
+import { remarkNonemptyLists } from '../core/response-markdown';
 
 interface Props {
   providedData?:string[]|(()=>string[]);
@@ -68,7 +68,7 @@ export const MessageBubble=memo(function MessageBubble({ providedData,assets=[],
           if(found)return <ResponseAsset asset={found} label={alt}/>;
           return role==='user'&&src&&!research?<ResponseAsset asset={{id:'public',name:alt||'Изображение',kind:'image',origin:'web',url:src}}/>:<span>Изображение не подтверждено реестром материалов.</span>;
         },
-        pre: ({ children,node }) => {
+        pre: ({ children }) => {
           return <div className="code-block"><pre>{children}</pre><button className="code-copy" title="Копировать код" onClick={event => { const code = event.currentTarget.parentElement?.querySelector('code')?.textContent; if (code) void copy(code); }}><Copy size={13}/></button></div>;
         },
         table:({children})=><div className="response-table-scroll" role="region" aria-label="Таблица" tabIndex={0}><table>{children}</table><button className="text-btn" onClick={event=>{const table=event.currentTarget.parentElement?.querySelector('table');if(table)void copy(Array.from(table.rows).map(r=>Array.from(r.cells).map(c=>c.textContent?.replace(/[\t\r\n]/g,' ')||'').join('\t')).join('\n'));}}>Копировать таблицу</button></div>,

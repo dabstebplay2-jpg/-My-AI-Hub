@@ -15,6 +15,7 @@ export async function parseFile(file:File):Promise<ParsedFile>{
     }
     let blocks:Omit<DocumentFragment,'id'>[]=[];
     let pages:number|undefined;
+    let verbatim=false;
     const warnings:string[]=[];
     if(ext==='pdf'){
       const pdfjs=await import('pdfjs-dist');
@@ -51,12 +52,15 @@ export async function parseFile(file:File):Promise<ParsedFile>{
       if(!textExtensions.has(ext)&&!file.type.startsWith('text/'))throw new Error(`Формат .${ext} не поддерживается. Используйте PDF, DOCX, TXT, MD, JSON, CSV, XLSX или изображение.`);
       const data=await file.arrayBuffer();
       let text:string;
-      try{text=new TextDecoder('utf-8',{fatal:true}).decode(data);}catch{throw new Error('Не удалось прочитать UTF-8. Сохраните текст в UTF-8; бинарные файлы не анализируются как текст.');}
+      try{text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(data);}catch{throw new Error('Не удалось прочитать UTF-8. Сохраните текст в UTF-8; бинарные файлы не анализируются как текст.');}
       if(text.includes('\0'))throw new Error('Файл содержит бинарные данные.');
-      blocks=text.split(/\n\s*\n/).map(text=>({kind:/^#{1,6}\s/.test(text)?'heading':'paragraph',text}));
+      // Preserve source indentation, line endings and delimiters across fragments.
+      verbatim=true;
+      blocks=[{kind:'paragraph',text}];
     }
-    const document=makeDocument(file.name,ext,blocks,pages);document.warnings.push(...warnings.slice(0,30));
+    const document=makeDocument(file.name,ext,blocks,pages,verbatim);
+    document.warnings.push(...warnings.slice(0,30));
     if(!document.fragments.length)throw new Error(ext==='pdf'?'В PDF не найден текстовый слой. OCR пока недоступен. Прикрепите текстовую версию или изображения страниц.':'В файле не найдено читаемого текста.');
-    return {name:file.name,type:'text',content:document.fragments.map(block=>block.text).join('\n\n'),document};
+    return {name:file.name,type:'text',content:document.fragments.map(block=>block.text).join(verbatim?'':'\n\n'),document};
   }catch(error){return {name:file.name,type:'error',error:error instanceof Error?error.message:String(error)};}
 }

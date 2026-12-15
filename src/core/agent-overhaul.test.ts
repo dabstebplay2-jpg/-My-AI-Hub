@@ -19,11 +19,11 @@ import {calculate} from './calculator';
 import {readPublicPage} from './research/reader';
 import {EMPTY_STATE,newChat,parseWorkspace} from './workspace';
 
-// The real PDF parser runs with the installed worker; only its browser URL is
-// adapted to Node. No document text or PDF API is replaced with fixtures.
+// PDF.js ships a Node-compatible build and worker. Browser globals such as
+// DOMMatrix are absent on Node 24, so load the official pair for this test.
 vi.mock('pdfjs-dist',async()=>{
-  const actual=await vi.importActual<typeof import('pdfjs-dist')>('pdfjs-dist');
-  return {...actual,GlobalWorkerOptions:{set workerSrc(_value:string){actual.GlobalWorkerOptions.workerSrc=pathToFileURL(createRequire(import.meta.url).resolve('pdfjs-dist/build/pdf.worker.min.mjs')).href;}}};
+  const actual=await import('pdfjs-dist/legacy/build/pdf.mjs');
+  return {...actual,GlobalWorkerOptions:{set workerSrc(_value:string){actual.GlobalWorkerOptions.workerSrc=pathToFileURL(createRequire(import.meta.url).resolve('pdfjs-dist/legacy/build/pdf.worker.min.mjs')).href;}}};
 });
 vi.mock('mammoth',async()=>{const actual=await vi.importActual<typeof import('mammoth')>('mammoth');return {default:{convertToHtml:({arrayBuffer}:{arrayBuffer:ArrayBuffer})=>actual.convertToHtml({buffer:Buffer.from(arrayBuffer)})}};});
 const params={endpoint:'http://localhost:11434/api/chat',providerId:'ollama',protocol:'ollama' as const,model:'qwen3.5:9b-q4_K_M'};

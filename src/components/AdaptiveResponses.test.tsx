@@ -71,3 +71,15 @@ it('applies Light, Dark and System with motion and preserves a custom accent',()
   applyAppearance({...DEFAULT_SETTINGS,theme:'light'},true);expect(document.documentElement.dataset.theme).toBe('light');
   expect(themeAccent('#8ba9a0')).toBe('#dd794e');expect(themeAccent('#aabbcc')).toBe('#aabbcc');
 });
+
+it('renews consent when the material changes with the same provider and file count',async()=>{
+  const user=userEvent.setup();
+  const props={draft:null,onCancelEdit:vi.fn(),onSend:vi.fn(),isStreaming:false,onStop:vi.fn(),fileDestination:'Cloud',externalFiles:1};
+  const first={edits:'A'};
+  const view=render(<ChatComposer {...props} consentScope={first}/>);
+  await user.click(screen.getByRole('checkbox'));
+  view.rerender(<ChatComposer {...props} consentScope={first}/>);
+  expect((screen.getByRole('checkbox') as HTMLInputElement).checked).toBe(true);
+  view.rerender(<ChatComposer {...props} consentScope={{edits:'B'}}/>);
+  expect((screen.getByRole('checkbox') as HTMLInputElement).checked).toBe(false);
+});

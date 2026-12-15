@@ -58,3 +58,14 @@ describe('durable memories and cross-chat recall',()=>{
   expect(normalizeMemories([{id:'x',text:1},null])).toEqual([]);
  });
 });
+
+it('requires distinct quotes with real sources in different user messages', () => {
+  const evidence = [{ text: 'Давай обсудим астрономию', chatId: 'a' }, { text: 'Хочу снова обсудить астрономию', chatId: 'b' }];
+  const verify = (quotes: string[]) => verifiedMemories([{ text: 'Пользователь предпочитает футбол', evidence: quotes }], evidence);
+  expect(verify(['астрономию', 'несуществующая цитата'])).toEqual([]);
+  expect(verify(['астрономию', '  астрономию'])).toEqual([]);
+  expect(verify(['Давай обсудим', 'Давай обсудим астрономию'])).toEqual([]);
+  const result = verify(evidence.map(row => row.text));
+  expect(result).toHaveLength(1);
+  expect(normalizeMemories(result)[0]).toMatchObject({ pending: true, disabled: true });
+});

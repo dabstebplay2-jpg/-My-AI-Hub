@@ -49,8 +49,8 @@ fn validate_paths(paths: &[String], nested: bool) -> Result<()> {
 impl PythonRequest {
     pub fn image(&self) -> &'static str {
         match self.environment {
-            PythonEnvironment::Standard => "python:3.12-slim",
-            PythonEnvironment::Data => "dd-execution:3",
+            PythonEnvironment::Standard => crate::processes::PYTHON_IMAGE,
+            PythonEnvironment::Data => crate::processes::DATA_IMAGE,
         }
     }
 

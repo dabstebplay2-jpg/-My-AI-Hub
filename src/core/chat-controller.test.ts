@@ -1,17 +1,18 @@
-﻿import {readFileSync} from 'node:fs';
-import {beforeEach,describe,expect,it,vi} from 'vitest';
-import {ChatController, DIRECT_SEARCH, type ChatControllerHost, type ChatRunInput, type ComposerEdit, type ApprovalLifecycle} from './chat-controller';
-import {newChat} from './workspace';
-import {newExecution, type ExecutionEvent} from './execution';
-import {DEFAULT_SETTINGS, type AppSettings, type AppState} from './types';
-import {streamChat} from './providers/openai-compatible';
-import {resolveModelCapabilities} from './model-capabilities';
-import {resolveRequest} from './auto-route';
-import {analyzeIntent} from './intent';
-import {systemTime} from './time-context';
+import { readFileSync } from 'node:fs';
+import { beforeEach,describe,expect,it,vi } from 'vitest';
+import { ChatController,DIRECT_SEARCH,type ChatControllerHost,type ChatRunInput,type ComposerEdit,type ApprovalLifecycle } from './chat-controller';
+import { newChat } from './workspace';
+import { request } from './native';
+import { resolveRequest } from './auto-route';
+import { legacyExecution,newExecution,type ExecutionEvent } from './execution';
+import { DEFAULT_SETTINGS,type AppSettings,type AppState } from './types';
+import { streamChat } from './providers/openai-compatible';
+import { analyzeIntent } from './intent';
+import { systemTime } from './time-context';
 import * as codingNative from './coding-native';
-import {prepareChatEnvironment} from './chat-terminal';
-import type {TaskIntent} from './intent';
+import { prepareChatEnvironment } from './chat-terminal';
+import type { TaskIntent } from './intent';
+
 
 vi.mock('./native',async original=>({...await original<object>(),request:vi.fn()}));
 vi.mock('./providers/openai-compatible',async original=>({...await original<object>(),streamChat:vi.fn()}));
@@ -350,5 +351,110 @@ describe('restored tasks and privacy',()=>{
     // Ни одного вызова модели/инструмента: задача остановлена на согласии.
     expect(events.some(event=>event.type==='tool'||event.type==='model')).toBe(false);
     expect(streamChat).not.toHaveBeenCalled();
+  });
+});
+
+describe('Chat history, consent and local requests',()=>{
+  const task:ChatRunInput={text:'Привет!',attachments:[],search:'off',mode:'chat',source:'ui',researchMode:'smart'};
+  beforeEach(async()=>{
+    const actual=await vi.importActual<typeof import('./intent')>('./intent');
+    vi.mocked(analyzeIntent).mockImplementation(actual.analyzeIntent);
+    vi.mocked(streamChat).mockImplementation(async function*(){yield {type:'content',text:'Ответ получен.'};});
+  });
+
+  async function submit(host:ReturnType<typeof makeHost>,options:Partial<ChatRunInput>={}){
+    const run=new ChatController(host).run({...task,...options});
+    if(run.status!=='ACCEPTED') throw new Error(run.status);
+    await run.done;
+    return run.submitted;
+  }
+
+  it('retains the original continuation and user edits when a regenerated answer fails',async()=>{
+    const host=makeHost();
+    const chat=newChat();
+    chat.messages=[{role:'user',content:'Как дела?'},{role:'assistant',content:'Отлично.'},
+      {role:'user',content:'FUTURE_QUESTION'},{role:'assistant',content:'FUTURE_ANSWER'}];
+    chat.artifactEdits={'3:text':'MANUAL_EDIT'};
+    chat.dynamicValues={'3:ui:1':{x:'FUTURE_VALUE'}};
+    host.state.chats[chat.id]=chat;
+    host.state.activeChatId=chat.id;
+    const saved=structuredClone(chat);
+    vi.mocked(streamChat).mockImplementation(async function*(){throw new Error('test failure');});
+    expect(await submit(host,{text:'Как дела?',regenerate:true,editIndex:0})).toBe(true);
+    const branch=host.state.chats[host.state.activeChatId!];
+    expect(host.state.chats[chat.id]).toEqual(saved);
+    expect(branch.parent).toEqual({chatId:chat.id,messageIndex:1});
+    expect(branch.messages).toHaveLength(2);
+    expect(branch.artifactEdits).toEqual({});
+    expect(branch.dynamicValues).toEqual({});
+    expect(streamChat).toHaveBeenCalled();
+    expect(JSON.stringify(vi.mocked(streamChat).mock.calls[0][0])).not.toMatch(/FUTURE_|MANUAL_EDIT/);
+  });
+
+  it('asks before forwarding legacy terminal output, and keeps the message unsent if refused',async()=>{
+    const host=makeHost();
+    const chat=newChat();
+    chat.messages=[{role:'user',content:'Запусти команду'},{role:'assistant',content:'Готово.'}];
+    chat.steps[1]=[{kind:'action',text:'Запуск (host): example'},{kind:'observation',text:'LOCAL_MARKER'}];
+    chat.toolContexts[1]='LOCAL_MARKER';
+    chat.executions={1:legacyExecution(chat.steps[1],chat.id,1,Date.now())!};
+    host.state.chats[chat.id]=chat;
+    host.state.activeChatId=chat.id;
+    host.requestExternalConsent=vi.fn(async()=>false);
+    expect(await submit(host)).toBe(false);
+    expect(host.requestExternalConsent).toHaveBeenCalledTimes(1);
+    expect(streamChat).not.toHaveBeenCalled();
+    expect(host.state.chats[chat.id].messages).toHaveLength(2);
+    host.requestExternalConsent=vi.fn(async()=>true);
+    expect(await submit(host)).toBe(true);
+    expect(JSON.stringify(vi.mocked(streamChat).mock.calls[0][0].messages)).toContain('LOCAL_MARKER');
+  });
+
+  it('asks before reading a path even if intent detection misses the files group',async()=>{
+    vi.mocked(analyzeIntent).mockImplementation(text=>intentFor(text,[]));
+    const host=makeHost();
+    host.requestExternalConsent=vi.fn(async()=>false);
+    expect(await submit(host,{text:'Прочитай README.md'})).toBe(false);
+    expect(host.requestExternalConsent).toHaveBeenCalledOnce();
+    expect(resolveRequest).not.toHaveBeenCalled();
+    expect(streamChat).not.toHaveBeenCalled();
+  });
+
+  it('gates a file read inferred from earlier history before running a tool',async()=>{
+    const host=makeHost();
+    vi.mocked(analyzeIntent).mockImplementation(text=>intentFor(text,[]));
+    vi.mocked(resolveRequest).mockResolvedValueOnce({kind:'tool',tool:'read_file',args:{path:'README.md'}});
+    host.requestExternalConsent=vi.fn(async()=>false);
+    expect(await submit(host,{text:'Сделай это сам'})).toBe(true);
+    expect(host.requestExternalConsent).toHaveBeenCalledOnce();
+    expect(streamChat).not.toHaveBeenCalled();
+    expect(codingNative.codeRead).not.toHaveBeenCalled();
+  });
+
+  it.each(['посчитай 1+2?','посчитай 1/0'])('keeps %s local even with saved preferences',async text=>{
+    const host=makeHost();
+    host.state.memories=[{id:'m',text:'Я предпочитаю DEMO_PREF',sourceChat:'a',updatedAt:Date.now()}];
+    expect(await submit(host,{text})).toBe(true);
+    const chat=host.state.chats[host.state.activeChatId!];
+    expect(chat.generationModels[1]?.model).toBe('Локальный калькулятор');
+    expect(chat.messages[1].content).toBeTruthy();
+    if(text.endsWith('?'))expect(chat.messages[1].content).toBe('3');
+    expect(streamChat).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it('reuses the recorded result of a custom POST when regenerating, without repeating the side effect',async()=>{
+    const host=makeHost({customTools:[{enabled:true,id:'demo',name:'test',method:'POST',endpoint:'https://example.org/demo',queryField:'q',responsePath:''}]});
+    vi.mocked(request).mockResolvedValue(Response.json({id:'CONFIRMED_ITEM'}));
+    const text='/tool demo заказ';
+    expect(await submit(host,{text})).toBe(true);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(request).mock.calls[0][1]?.method).toBe('POST');
+    const config=host.settings();
+    host.settings=()=>({...config,customTools:[]});
+    expect(await submit(host,{text,editIndex:0,regenerate:true})).toBe(true);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(streamChat).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(vi.mocked(streamChat).mock.calls[1][0])).toContain('CONFIRMED_ITEM');
   });
 });

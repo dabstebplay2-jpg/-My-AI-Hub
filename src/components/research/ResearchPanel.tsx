@@ -2,6 +2,7 @@ import {useState,type ReactNode} from 'react';
 import {ExternalLink,Globe,Image as ImageIcon,Play,Search,X,Download,RotateCcw} from 'lucide-react';
 import type {MediaItem,ResearchReport} from '../../core/research/types';
 import {publicUrl} from '../../core/research/public-network';
+import {researchContext} from '../../core/research/runtime';
 import {openWebUrl,saveTextFile} from '../../core/native';
 import {SearchSources} from '../SearchSources';
 import {ResponseAsset} from '../ResponseAsset';
@@ -48,7 +49,7 @@ export function ResearchPanel({report,children,onRetry,onRegenerate,answer}:{rep
   const hasInlineImage=responseAssets([],report).some(asset=>asset.kind==='image'&&(answer?.includes('asset:'+asset.id)||!!asset.url&&answer?.includes(asset.url)));
   const illustration=!hasInlineImage&&report.plan.images&&report.plan.kind==='guide'?report.images.find(image=>image.url!==image.sourceUrl&&report.documents.some(doc=>doc.status==='read'&&doc.url===image.sourceUrl)):undefined;
   const status=!report.finishedAt?'Ищу информацию…':report.status==='cancelled'?'Поиск остановлен':report.status==='unavailable'?'Поиск недоступен':report.status==='partial'?'Поиск завершён частично':'Поиск завершён';
-  const save=async()=>{try{const {researchContext}=await import('../../core/research/runtime');await saveTextFile('# '+report.plan.question+'\n\n'+(answer||'')+'\n\n## Материалы и источники\n'+researchContext(report)+'\n\n## Изображения\n'+report.images.map(item=>'- ['+item.title+']('+item.sourceUrl+')').join('\n')+'\n\n## Видео\n'+report.videos.map(item=>'- ['+item.title+']('+item.url+')').join('\n'),'DabsteB-research.md');}catch{setError('Не удалось сохранить исследование.');}};
+  const save=async()=>{try{await saveTextFile('# '+report.plan.question+'\n\n'+(answer||'')+'\n\n## Материалы и источники\n'+researchContext(report)+'\n\n## Изображения\n'+report.images.map(item=>'- ['+item.title+']('+item.sourceUrl+')').join('\n')+'\n\n## Видео\n'+report.videos.map(item=>'- ['+item.title+']('+item.url+')').join('\n'),'DabsteB-research.md');}catch{setError('Не удалось сохранить исследование.');}};
   const generation=report.answerGeneration;
   return <div className="research-answer">
     {children}

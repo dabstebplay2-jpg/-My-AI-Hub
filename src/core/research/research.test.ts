@@ -5,11 +5,12 @@ import {streamChat} from '../providers/openai-compatible';
 import {fallbackPlan,planSearch,queryRelevant} from './planner';
 import {extractHtml,readPublicPage} from './reader';
 import {publicUrl,type PublicFetcher} from './public-network';
-import {makeBudget,searchMedia,searchWeb,resetSearchCaches} from './providers';
+import {makeBudget,searchMedia,searchWeb,resetSearchCaches,searchConnectionId} from './providers';
 import {runResearch,researchContext,auditCitations,resetResearchCache} from './runtime';
 import {restoreResearch} from './restore';
 import {createResearchRunner} from './session';
 import {rankSources} from './ranking';
+import {systemTime} from '../time-context';
 import {researchItems,groundedCatalogAnswer} from './catalog';
 vi.mock('../native',async original=>({...await original<object>(),request:vi.fn()}));
 vi.mock('../providers/openai-compatible',async original=>({...await original<object>(),streamChat:vi.fn()}));
@@ -24,6 +25,27 @@ const signal=()=>new AbortController().signal;
 beforeEach(()=>{vi.resetAllMocks();resetSearchCaches();resetResearchCache();});
 
 describe('topic-safe planning',()=>{
+  const clock=systemTime(new Date('2026-12-13T10:00:00Z'),'Europe/Moscow');
+  it.each([
+    ['за 2025-01-01','2025-01-01','2025-01-01'],
+    ['за 14.02.2026','2026-02-14','2026-02-14'],
+    ['с 2026-01-01','2026-01-01','2026-12-13'],
+    ['с 2026-11-03 по 2026-11-10','2026-11-03','2026-11-10'],
+  ])('keeps an explicit news period %s', (period,startDate,endDate)=>{
+    const plan=fallbackPlan('Новости ИИ '+period,[],'smart',clock);
+    expect(plan.timeRange).toMatchObject({startDate,endDate});
+    expect(plan.asOf).toBe(endDate);
+    expect(plan.queries.join(' ')).toContain('after:'+startDate);
+  });
+  it.each([
+    ['Europe/Moscow','2026-12-12T01:00:00+03:00','2026-12-11T23:59:59+03:00'],
+    ['America/New_York','2026-12-12T23:00:00-05:00','2026-12-13T00:00:00-05:00'],
+  ])('filters by local midnight in %s without applying an additional UTC day', (zone,inside,outside)=>{
+    const plan=fallbackPlan('Новости ИИ за вчера',[],'smart',systemTime(new Date(clock.now),zone));
+    const row={title:'Artificial intelligence announcement',snippet:'AI update',url:'https://news.example/ai-update',readStatus:'read' as const};
+    expect(rankSources([{...row,publishedAt:inside}],plan,5)[0]).toMatchObject({dateStatus:'matching'});
+    expect(rankSources([{...row,publishedAt:outside}],plan,5)).toEqual([]);
+  });
   it('plans multilingual manhwa queries for the requested date and rejects HoYoverse drift',async()=>{
     vi.mocked(streamChat).mockImplementation(async function*(){yield {type:'content',text:JSON.stringify({queries:['Genshin Impact 2026 banners','Honkai Star Rail manhwa 2026','most popular Korean manhwa November 2026']})};});
     const plan=await planSearch('Найди 15 популярных манхв на 3 ноября 2026 года с описаниями, обложками и источниками',[{role:'user',content:'Genshin Impact and Honkai'}],'deep',{endpoint:'http://fixture/chat',model:'fixture'});
@@ -42,6 +64,27 @@ describe('topic-safe planning',()=>{
 });
 
 describe('public article and document reading',()=>{
+  it('does not use the article URL as a missing image',()=>{
+    const url='https://example.org/article';
+    expect(extractHtml('<main>Article</main>',url).image).toBeUndefined();
+    expect(extractHtml('<meta property="og:image" content="   ">',url).image).toBeUndefined();
+    expect(extractHtml('<meta property="og:image" content="/cover.jpg">',url).image).toBe('https://example.org/cover.jpg');
+  });
+  it('does not count generated page labels as extracted PDF text',async()=>{
+    const destroy=vi.fn();
+    vi.doMock('pdfjs-dist',()=>({
+      GlobalWorkerOptions:{},
+      getDocument:()=>({destroy,promise:Promise.resolve({
+        numPages:6,getMetadata:async()=>null,getPage:async()=>({getTextContent:async()=>({items:[{str:'  '}]})}),
+      })}),
+    }));
+    try{
+      const doc=await readPublicPage('https://example.org/scan.pdf',{fetcher:async url=>({url,mime:'application/pdf',bytes:new Uint8Array()})});
+      expect(doc).toMatchObject({pages:6,text:'',status:'unavailable'});
+      expect(doc.error).toContain('OCR');
+      expect(destroy).toHaveBeenCalledOnce();
+    }finally{vi.doUnmock('pdfjs-dist');}
+  });
   it('extracts author, date, headings, tables and all homepage articles without running page resources',()=>{
     const doc=extractHtml(article('Ollama features','<p>Ollama supports a local chat API and tools for local inference.</p><table><tr><th>Product</th><th>Context</th></tr><tr><td>Ollama</td><td>8192</td></tr></table>'),'https://example.org/a');
     expect(doc.status).toBe('read');expect(doc.author).toBe('Fixture author');expect(doc.publishedAt).toBe('2026-11-02');expect(doc.tables[0]).toContain('Ollama | 8192');expect(doc.text).not.toContain('run_command');expect(doc.text).not.toContain('advertisement');
@@ -93,6 +136,40 @@ describe('provider routing, cost and freshness',()=>{
     vi.mocked(request).mockImplementation(async()=>Response.json({results:manhwaRows}));const plan=fallbackPlan('Популярные манхвы 2026');
     await searchWeb(plan,settings(),'smart',12,makeBudget('smart',0),signal());const count=vi.mocked(request).mock.calls.length;
     await searchWeb(plan,settings(),'smart',12,makeBudget('smart',0),signal());expect(request).toHaveBeenCalledTimes(count);
+  });
+  it('separates provider and report caches after editing a custom search connection',async()=>{
+    const config=settings();
+    config.customSearch={id:'same-id',name:'Search',endpoint:'https://a.example.org/search',enabled:true,method:'GET',queryField:'q',responsePath:'results'};
+    vi.mocked(request).mockImplementation(async url=>{
+      const host=new URL(String(url)).hostname;
+      return Response.json({results:manhwaRows.map((row,i)=>({...row,url:'https://site'+i+'.'+host+'/manhwa'}))});
+    });
+    const run=()=>runResearch({question:'Популярные манхвы 2026',mode:'fast',settings:config,signal:signal()});
+    const first=await run();
+    expect(first.sources[0].url).toContain('.a.example.org');
+    expect((await run()).fromCache).toBe(true);
+    config.customSearch.endpoint='https://b.example.org/search';
+    const second=await run();
+    expect(second.fromCache).not.toBe(true);
+    expect(second.sources[0].url).toContain('.b.example.org');
+    expect(vi.mocked(request).mock.calls.some(([url])=>new URL(String(url)).hostname==='b.example.org')).toBe(true);
+  });
+  it('invalidates cached custom results when only credentials change and keeps keys out of cache identities',async()=>{
+    const config=settings();
+    config.customSearch={id:'custom',name:'Search',endpoint:'https://example.org/search',enabled:true,method:'GET',queryField:'q',responsePath:'results',key:'fixture-one'};
+    vi.mocked(request).mockImplementation(async (_url,options)=>{
+      const owner=new Headers(options?.headers).get('Authorization')==='Bearer fixture-one'?'first':'second';
+      return Response.json({results:manhwaRows.map((row,i)=>({...row,url:'https://site'+i+'.example.org/'+owner}))});
+    });
+    const run=()=>runResearch({question:'Популярные манхвы 2026',mode:'fast',settings:config,signal:signal()});
+    const id=await searchConnectionId(config);
+    expect(id).not.toContain('fixture-one');
+    expect((await run()).sources[0].url).toContain('/first');
+    config.customSearch.key='fixture-two';
+    const nextId=await searchConnectionId(config);
+    expect(nextId).not.toBe(id);
+    expect(nextId).not.toContain('fixture-two');
+    expect((await run()).sources[0].url).toContain('/second');
   });
   it('expires current-news cache entries rather than serving them indefinitely',async()=>{
     vi.useFakeTimers();try{

@@ -4,7 +4,8 @@ use tauri::{ipc::Channel, State, WebviewWindow};
 use crate::{CodingRuntime, workspace::{Result, main_window, root_path}};
 
 const MAX_OUTPUT: usize = 1024 * 1024;
-const PYTHON_IMAGE: &str = "python:3.12-slim";
+pub(crate) const PYTHON_IMAGE: &str = "python:3.12-slim";
+pub(crate) const DATA_IMAGE: &str = "dd-execution:3";
 #[derive(Clone, Serialize)]
 pub struct TerminalChunk { pub stream: String, pub text: String }
 #[derive(Serialize)]
@@ -123,8 +124,49 @@ fn docker_cli() -> Result<String> {
         let candidates=[std::env::var_os("LOCALAPPDATA").map(|p|std::path::PathBuf::from(p).join("Programs/DockerDesktop/resources/bin/docker.exe")),std::env::var_os("ProgramFiles").map(|p|std::path::PathBuf::from(p).join("Docker/Docker/resources/bin/docker.exe"))];
         candidates.into_iter().flatten().find(|path|path.is_file()).ok_or("Docker Desktop CLI не найден в стандартном каталоге установки")?.to_string_lossy().into_owned()
     };
-    #[cfg(not(windows))] let docker="/usr/bin/docker";
+    #[cfg(not(windows))]
+    let docker = ["/usr/bin/docker", "/usr/local/bin/docker"].into_iter()
+        .find(|path| Path::new(path).is_file())
+        .ok_or("Docker CLI не найден")?.to_owned();
     Ok(docker)
+}
+
+fn python_environments(tags: &str) -> Vec<String> {
+    [(PYTHON_IMAGE, "standard"), (DATA_IMAGE, "data")].into_iter()
+        .filter(|(image, _)| tags.lines().any(|tag| tag == *image))
+        .map(|(_, mode)| mode.to_owned())
+        .collect()
+}
+
+#[tauri::command]
+pub async fn code_python_environments(window: WebviewWindow, shutdown: State<'_, crate::shutdown::Shutdown>) -> Result<Vec<String>> {
+    main_window(&window)?;
+    shutdown.check_running()?;
+    tauri::async_runtime::spawn_blocking(|| -> Result<Vec<String>> {
+        let docker = docker_cli()?;
+        let args = [
+            "image".into(), "ls".into(), "--format".into(), "{{.Repository}}:{{.Tag}}".into(),
+            "--filter".into(), format!("reference={PYTHON_IMAGE}"),
+            "--filter".into(), format!("reference={DATA_IMAGE}"),
+        ];
+        let response = execute_program(&std::env::temp_dir(), &docker, &args, 3, Arc::new(AtomicBool::new(false)), None)?;
+        if response.status != "completed" || response.code != Some(0) {
+            return Err("Не удалось проверить образы Python. Запустите Docker Desktop с контейнерами Linux.".into());
+        }
+        Ok(python_environments(&response.stdout))
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[derive(Debug, PartialEq)]
+enum Creation { Created, Rejected, Unknown }
+
+fn creation_state(created: &Execution) -> Creation {
+    match (created.status.as_str(), created.code) {
+        ("completed", Some(0)) => Creation::Created,
+        ("completed", Some(_)) if created.stdout.trim().is_empty() => Creation::Rejected,
+        // Timeout, cancellation or a partial response may race daemon-side creation.
+        _ => Creation::Unknown,
+    }
 }
 
 fn missing_container(result: &Execution) -> bool {
@@ -152,6 +194,7 @@ fn remove_sandbox(folder: &Path, docker: &str, name: &str, deadline: Instant) ->
     Err(format!("Не удалось подтвердить или очистить Docker-песочницу {name}."))
 }
 
+#[cfg(windows)]
 pub(crate) fn cleanup_sandboxes(sandboxes: &Mutex<HashSet<String>>) -> Result<()> {
     let names = sandboxes.lock().map_err(|e| e.to_string())?.clone();
     if names.is_empty() { return Ok(()); }
@@ -194,18 +237,32 @@ fn run_sandbox(folder: &Path, command: &str, timeout: u64, cancel: Arc<AtomicBoo
     if python_image.is_some() { args.extend(["python", "-I", "-B", "-u", "-c", crate::python_tool::RUNNER].map(str::to_owned)); }
     else if python { args.extend(["python", "-I", "-B", "-u", "-"].map(str::to_owned)); }
     else { args.extend(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command].map(str::to_owned)); }
+    let created = execute_program(folder, &docker, &args, 30, cancel.clone(), None)?;
+    let state = creation_state(&created);
+    if state == Creation::Rejected {
+        let hint = match image {
+            DATA_IMAGE => "Соберите образ из корня проекта: docker build --platform linux/amd64 -t dd-execution:3 docker/python-data",
+            PYTHON_IMAGE => "Загрузите образ: docker pull python:3.12-slim",
+            _ => "Проверьте доступность образа .NET SDK.",
+        };
+        return Err(format!("Песочница не запущена: {}. Проверьте Docker Desktop (Linux engine). {hint}", created.stderr.trim()));
+    }
     sandboxes.lock().map_err(|e| e.to_string())?.insert(name.clone());
-    let result = (|| {
-        let created=execute_program(folder,&docker,&args,30,cancel.clone(),None)?;
-        if created.status == "cancelled" { return Ok(created); }
-        if created.code != Some(0) || created.status != "completed" { return Err(format!("Песочница не запущена: {}. Нужен Docker Desktop (Linux engine) и образ {}. Команда на компьютере не выполнялась.",created.stderr,image)); }
-          let mut start = vec!["start".into(), "-a".into()];
-          if python { start.push("-i".into()); }
-          start.push(name.clone());
-          execute_program_with_input(folder, &docker, &start, timeout, cancel, channel, python.then_some(command))
-    })();
-    remove_sandbox(folder, &docker, &name, Instant::now() + Duration::from_secs(8))?;
-    sandboxes.lock().map_err(|e| e.to_string())?.remove(&name);
+    let result = if state == Creation::Created {
+        let mut start = vec!["start".into(), "-a".into()];
+        if python { start.push("-i".into()); }
+        start.push(name.clone());
+        execute_program_with_input(folder, &docker, &start, timeout, cancel, channel, python.then_some(command))
+    } else {
+        Ok(created)
+    };
+    match remove_sandbox(folder, &docker, &name, Instant::now() + Duration::from_secs(8)) {
+        Ok(()) => { sandboxes.lock().map_err(|e| e.to_string())?.remove(&name); }
+        Err(error) => {
+            // Keep the label-checked retry for shutdown. Never repeat a completed operation.
+            eprintln!("Не удалось очистить песочницу {name}: {error}");
+        }
+    }
     result
 }
 
@@ -254,27 +311,56 @@ pub fn code_cancel(window: WebviewWindow, state: State<'_, CodingRuntime>, id: S
 }
 
 #[derive(Serialize)]
-pub struct GitOverview { pub status: String, pub unstaged: String, pub staged: String }
+pub struct GitOutput { text: String, truncated: bool }
+#[derive(Serialize)]
+pub struct GitOverview { status: GitOutput, unstaged: GitOutput, staged: GitOutput }
 #[tauri::command]
-pub async fn code_git(window: WebviewWindow, root: String) -> Result<GitOverview> {
+pub async fn code_git(window: WebviewWindow, root: String, path: Option<String>) -> Result<GitOverview> {
     main_window(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
         let root = root_path(&root)?;
-        let git = |args: &[&str]| -> Result<String> {
-            let args = [vec!["--no-pager", "-c", "core.fsmonitor=false"], args.to_vec()].concat().into_iter().map(String::from).collect::<Vec<_>>();
+        let path = path.filter(|p| !p.is_empty()).unwrap_or_else(|| ".".into()).replace('\\', "/");
+        crate::workspace::checked_path(&root, &path)?;
+        let git = |args: &[&str]| -> Result<GitOutput> {
+            let args = [
+                &["--no-pager", "--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "core.quotepath=false"][..],
+                args, &["--", path.as_str()],
+            ].concat().into_iter().map(String::from).collect::<Vec<_>>();
             let result = execute_program(&root, "git", &args, 10, Arc::new(AtomicBool::new(false)), None)?;
             if result.status != "completed" || result.code != Some(0) { return Err(format!("Git: {}", result.stderr.chars().take(800).collect::<String>())); }
-            Ok(result.stdout)
+            Ok(GitOutput { text: result.stdout, truncated: result.truncated })
         };
-        Ok(GitOverview { status: git(&["status", "--short", "--branch", "--untracked-files=normal", "--", "."] )?,
-            unstaged: git(&["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--", "."] )?,
-            staged: git(&["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", "--", "."] )? })
+        Ok(GitOverview {
+            status: git(&["status", "--short", "--branch", "--untracked-files=normal"])?,
+            unstaged: git(&["diff", "--no-ext-diff", "--no-textconv", "--no-color"])?,
+            staged: git(&["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color"])?,
+        })
     }).await.map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn image_probe_recognizes_only_the_exact_local_tags() {
+        assert!(python_environments("dd-execution:2\npython:latest\n").is_empty());
+        assert_eq!(python_environments("dd-execution:3\r\n"), vec!["data"]);
+        assert_eq!(python_environments("dd-execution:3\npython:3.12-slim\n"), vec!["standard", "data"]);
+    }
+
+    #[test]
+    fn creation_rejection_does_not_queue_cleanup_but_timeout_does() {
+        let mut result = Execution { code: Some(125), stdout: String::new(), stderr: "daemon offline".into(),
+            status: "completed".into(), truncated: false, elapsed_ms: 0, files: Vec::new() };
+        assert_eq!(creation_state(&result), Creation::Rejected);
+        result.status = "timeout".into();
+        assert_eq!(creation_state(&result), Creation::Unknown);
+        result.status = "cancelled".into();
+        assert_eq!(creation_state(&result), Creation::Unknown);
+        result.status = "completed".into();
+        result.code = Some(0);
+        assert_eq!(creation_state(&result), Creation::Created);
+    }
     #[cfg(windows)]
     #[test] fn supports_native_cmd() { let result=execute_selected_shell(&std::env::temp_dir(),"echo CMD_OK & exit /b 7",10,Arc::new(AtomicBool::new(false)),None,crate::access::Shell::Cmd).unwrap(); assert_eq!(result.code,Some(7)); assert!(result.stdout.contains("CMD_OK")); }
     #[test]

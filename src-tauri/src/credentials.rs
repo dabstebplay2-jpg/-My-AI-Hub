@@ -68,18 +68,22 @@ fn target(window: &WebviewWindow, connection: &str) -> Result<Vec<u16>> {
 
 #[tauri::command]
 pub fn credential_read(window: WebviewWindow, connection: String) -> Result<Option<String>> {
-    let target = target(&window, &connection)?;
     #[cfg(windows)]
-    return windows::read(&target);
+    return windows::read(&target(&window, &connection)?);
+    #[cfg(not(windows))]
+    target(&window, &connection)?;
     #[cfg(not(windows))]
     Err("Системное хранилище ключей требует Windows".into())
 }
 
 #[tauri::command]
 pub fn credential_write(window: WebviewWindow, connection: String, key: Option<String>) -> Result<()> {
-    let mut target = target(&window, &connection)?;
     #[cfg(windows)]
-    return windows::write(&mut target, key);
+    return windows::write(&mut target(&window, &connection)?, key);
+    #[cfg(not(windows))]
+    drop(key);
+    #[cfg(not(windows))]
+    target(&window, &connection)?;
     #[cfg(not(windows))]
     Err("Системное хранилище ключей требует Windows".into())
 }

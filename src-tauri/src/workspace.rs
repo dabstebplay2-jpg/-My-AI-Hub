@@ -63,7 +63,7 @@ fn read_optional(path: &Path) -> Result<Option<String>> {
     if text.contains('\0') { return Err("Двоичные файлы не поддерживаются".into()); }
     Ok(Some(text))
 }
-fn atomic_write(path: &Path, content: &str) -> Result<()> {
+fn atomic_write(path: &Path, content: &str, check: impl FnOnce() -> Result<()>) -> Result<()> {
     let parent = path.parent().ok_or("Нет родительской папки")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let temporary = parent.join(format!(".aihub-{}.pending", unique_id()));
@@ -72,10 +72,29 @@ fn atomic_write(path: &Path, content: &str) -> Result<()> {
         file.write_all(content.as_bytes()).map_err(|e| e.to_string())?;
         file.sync_all().map_err(|e| e.to_string())?; drop(file);
         if let Ok(metadata) = fs::metadata(path) { fs::set_permissions(&temporary, metadata.permissions()).map_err(|e| e.to_string())?; }
+        check()?;
         fs::rename(&temporary, path).map_err(|e| e.to_string())
     })();
     if result.is_err() { let _ = fs::remove_file(&temporary); }
     result
+}
+
+// Check the version after preparing the temporary file, immediately before
+// replacing or deleting the target. External editors do not hold our mutex.
+fn update_file(root: &Path, relative: &str, expected: Option<&str>, target: Option<&str>) -> Result<()> {
+    let path = checked_path(root, relative)?;
+    let check = || {
+        if checked_path(root, relative)? != path || read_optional(&path)?.as_deref() != expected {
+            return Err(format!("Конфликт: {relative} изменён на диске"));
+        }
+        Ok(())
+    };
+    if let Some(text) = target {
+        atomic_write(&path, text, check)
+    } else {
+        check()?;
+        fs::remove_file(&path).map_err(|e| e.to_string())
+    }
 }
 
 #[derive(Serialize)]
@@ -171,17 +190,17 @@ pub struct FileEdit { pub path: String, pub before: Option<String>, pub after: S
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Checkpoint { pub id: String, pub root: String, pub label: String, pub created_at: u64, pub status: String, pub edits: Vec<FileEdit> }
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckpointSummary { id: String, root: String, label: String, created_at: u64, status: String, edits: Vec<CheckpointFile> }
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 pub struct CheckpointFile { path: String }
 fn checkpoint_path(store: &Path, id: &str) -> Result<PathBuf> {
     if id.is_empty() || id.len() > 80 || !id.chars().all(|c| c.is_ascii_hexdigit() || c == '-') { return Err("Некорректный идентификатор контрольной точки".into()); }
     Ok(store.join(format!("{id}.json")))
 }
 fn save_checkpoint(store: &Path, checkpoint: &Checkpoint) -> Result<()> {
-    atomic_write(&checkpoint_path(store, &checkpoint.id)?, &serde_json::to_string(checkpoint).map_err(|e| e.to_string())?)
+    atomic_write(&checkpoint_path(store, &checkpoint.id)?, &serde_json::to_string(checkpoint).map_err(|e| e.to_string())?, || Ok(()))
 }
 pub fn apply_edits(root: &Path, store: &Path, edits: Vec<FileEdit>, label: String) -> Result<Checkpoint> {
     if edits.is_empty() || edits.len() > 12 || edits.iter().map(|e| e.after.len() + e.before.as_ref().map_or(0, String::len)).sum::<usize>() > 3 * 1024 * 1024 { return Err("Разрешено до 12 файлов и 3 МиБ на набор изменений".into()); }
@@ -194,19 +213,48 @@ pub fn apply_edits(root: &Path, store: &Path, edits: Vec<FileEdit>, label: Strin
     }
     let mut checkpoint = Checkpoint { id: unique_id(), root: root.to_string_lossy().into_owned(), label: label.chars().take(160).collect(), created_at: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64, status: "pending".into(), edits };
     save_checkpoint(store, &checkpoint)?;
-    let mut written = Vec::new();
+    let mut written: Vec<&FileEdit> = Vec::new();
     for edit in &checkpoint.edits {
-        let result = (|| { let path = checked_path(root, &edit.path)?; if read_optional(&path)? != edit.before { return Err(format!("Конфликт: {}", edit.path)); }
-            if let Some(parent) = path.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
-            let path = checked_path(root, &edit.path)?; atomic_write(&path, &edit.after) })();
+        let result = update_file(root, &edit.path, edit.before.as_deref(), Some(&edit.after));
         if let Err(error) = result {
-            for previous in written.iter().rev() { let previous: &FileEdit = previous; if let Ok(path) = checked_path(root, &previous.path) { if read_optional(&path).ok().flatten().as_deref() == Some(previous.after.as_str()) { if let Some(before) = &previous.before { let _ = atomic_write(&path, before); } else { let _ = fs::remove_file(&path); } } } }
+            for previous in written.iter().rev() {
+                let _ = update_file(root, &previous.path, Some(&previous.after), previous.before.as_deref());
+            }
             checkpoint.status = "failed".into(); let _ = save_checkpoint(store, &checkpoint);
             return Err(format!("{error}. Контрольная точка: {}", checkpoint.id));
         }
-        written.push(edit.clone());
+        written.push(edit);
     }
     checkpoint.status = "applied".into(); save_checkpoint(store, &checkpoint)?; Ok(checkpoint)
+}
+fn restore_edits(root: &Path, checkpoint: &mut Checkpoint) -> Result<()> {
+    let mut restored: Vec<&FileEdit> = Vec::new();
+    for edit in checkpoint.edits.iter().rev() {
+        let result: Result<bool> = (|| {
+            // A retry can already have some files at the desired version.
+            if read_optional(&checked_path(root, &edit.path)?)? == edit.before { return Ok(false); }
+            update_file(root, &edit.path, Some(&edit.after), edit.before.as_deref())?;
+            Ok(true)
+        })();
+        match result {
+            Ok(true) => restored.push(edit),
+            Ok(false) => continue,
+            Err(error) => {
+                let mut failed = Vec::new();
+                for previous in restored.into_iter().rev() {
+                    if let Err(reason) = update_file(root, &previous.path, previous.before.as_deref(), Some(&previous.after)) {
+                        failed.push(format!("{} ({reason})", previous.path));
+                    }
+                }
+                if !failed.is_empty() {
+                    checkpoint.status = "partially_restored".into();
+                    return Err(format!("Частичный откат: {} ({error}). Проверьте файлы: {}", edit.path, failed.join(", ")));
+                }
+                return Err(format!("Откат отменён: {} ({error})", edit.path));
+            }
+        }
+    }
+    Ok(())
 }
 pub fn restore_checkpoint(root: &Path, store: &Path, id: &str) -> Result<Checkpoint> {
     let mut checkpoint: Checkpoint = serde_json::from_str(&fs::read_to_string(checkpoint_path(store, id)?).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
@@ -215,12 +263,15 @@ pub fn restore_checkpoint(root: &Path, store: &Path, id: &str) -> Result<Checkpo
         let current = read_optional(&checked_path(root, &edit.path)?)?;
         if current.as_deref() != Some(edit.after.as_str()) && current != edit.before { return Err(format!("Конфликт отката: {} был изменён после контрольной точки", edit.path)); }
     }
-    for edit in checkpoint.edits.iter().rev() {
-        let path = checked_path(root, &edit.path)?;
-        if read_optional(&path)? == edit.before { continue; }
-        if let Some(before) = &edit.before { atomic_write(&path, before)?; } else { fs::remove_file(path).map_err(|e| e.to_string())?; }
+    if let Err(error) = restore_edits(root, &mut checkpoint) {
+        if checkpoint.status == "partially_restored" {
+            save_checkpoint(store, &checkpoint).map_err(|e| format!("{error}. Статус не сохранён: {e}"))?;
+        }
+        return Err(error);
     }
-    checkpoint.status = "restored".into(); save_checkpoint(store, &checkpoint)?; Ok(checkpoint)
+    checkpoint.status = "restored".into();
+    save_checkpoint(store, &checkpoint).map_err(|e| format!("Файлы восстановлены, но статус отката не сохранён: {e}"))?;
+    Ok(checkpoint)
 }
 fn store_path(app: &tauri::AppHandle) -> Result<PathBuf> { Ok(app.path().app_data_dir().map_err(|e| e.to_string())?.join("coding-checkpoints")) }
 #[tauri::command]
@@ -231,11 +282,33 @@ pub fn code_apply(window: WebviewWindow, app: tauri::AppHandle, state: State<'_,
 pub fn code_restore(window: WebviewWindow, app: tauri::AppHandle, state: State<'_, CodingRuntime>, root: String, id: String) -> Result<Checkpoint> {
     main_window(&window)?; let _lock = state.edits.lock().map_err(|e| e.to_string())?; restore_checkpoint(&root_path(&root)?, &store_path(&app)?, &id)
 }
+fn list_checkpoints(root: &Path, store: &Path) -> Result<Vec<CheckpointSummary>> {
+    let entries = match fs::read_dir(store) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut checkpoints = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") { continue; }
+        if entry.metadata().map(|meta| !meta.is_file() || meta.len() > 7 * 1024 * 1024).unwrap_or(true) { continue; }
+        let Ok(raw) = fs::read(path) else { continue };
+        let Ok(summary) = serde_json::from_slice::<CheckpointSummary>(&raw) else { continue };
+        if Path::new(&summary.root) != root { continue; }
+        let index = checkpoints.partition_point(|item: &CheckpointSummary| item.created_at >= summary.created_at);
+        if index < 30 {
+            checkpoints.insert(index, summary);
+            checkpoints.truncate(30);
+        }
+    }
+    Ok(checkpoints)
+}
 #[tauri::command]
-pub fn code_checkpoints(window: WebviewWindow, app: tauri::AppHandle, root: String) -> Result<Vec<CheckpointSummary>> {
-    main_window(&window)?; let root = root_path(&root)?; let mut checkpoints = Vec::new();
-    if let Ok(entries) = fs::read_dir(store_path(&app)?) { for entry in entries.flatten().take(1000) { if entry.metadata().map(|meta| meta.len() > 7 * 1024 * 1024).unwrap_or(true) { continue; } if let Ok(raw) = fs::read_to_string(entry.path()) { if let Ok(checkpoint) = serde_json::from_str::<Checkpoint>(&raw) { if Path::new(&checkpoint.root) == root { checkpoints.push(CheckpointSummary { id: checkpoint.id, root: checkpoint.root, label: checkpoint.label, created_at: checkpoint.created_at, status: checkpoint.status, edits: checkpoint.edits.into_iter().map(|edit| CheckpointFile { path: edit.path }).collect() }); } } } } }
-    checkpoints.sort_by(|a, b| b.created_at.cmp(&a.created_at)); checkpoints.truncate(30); Ok(checkpoints)
+pub async fn code_checkpoints(window: WebviewWindow, app: tauri::AppHandle, root: String) -> Result<Vec<CheckpointSummary>> {
+    main_window(&window)?;
+    let store = store_path(&app)?;
+    tauri::async_runtime::spawn_blocking(move || list_checkpoints(&root_path(&root)?, &store)).await.map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]
@@ -281,6 +354,55 @@ mod tests {
         assert!(restore_checkpoint(&fixture.0, &fixture.store(), &checkpoint.id).is_err());
         assert!(restore_checkpoint(&root, &fixture.store(), "../../escape").is_err());
     }
+    #[test]
+    fn late_restore_conflict_preserves_external_changes_and_compensates_prior_files() {
+        let fixture = Fixture::new();
+        let root = fixture.root();
+        fs::write(root.join("changed.txt"), "old").unwrap();
+        let mut checkpoint = apply_edits(&root, &fixture.store(), vec![
+            FileEdit { path: "late.txt".into(), before: None, after: "added".into() },
+            FileEdit { path: "changed.txt".into(), before: Some("old".into()), after: "changed".into() },
+            FileEdit { path: "new.txt".into(), before: None, after: "new".into() },
+            FileEdit { path: "already.txt".into(), before: None, after: "gone".into() },
+        ], "test".into()).unwrap();
+
+        // Simulate a retry, followed by an external save after preflight.
+        fs::remove_file(root.join("already.txt")).unwrap();
+        fs::write(root.join("late.txt"), "external").unwrap();
+        let error = restore_edits(&root, &mut checkpoint).unwrap_err();
+        assert!(error.contains("Конфликт"));
+        assert_eq!(fs::read_to_string(root.join("late.txt")).unwrap(), "external");
+        assert_eq!(fs::read_to_string(root.join("changed.txt")).unwrap(), "changed");
+        assert_eq!(fs::read_to_string(root.join("new.txt")).unwrap(), "new");
+        assert!(!root.join("already.txt").exists());
+        assert_eq!(checkpoint.status, "applied");
+    }
+
+    #[test]
+    fn lists_newest_thirty_across_the_entire_shared_checkpoint_store() {
+        let fixture = Fixture::new();
+        let root = fixture.root();
+        let store = fixture.store();
+        assert!(list_checkpoints(&root, &store).unwrap().is_empty());
+        fs::create_dir(&store).unwrap();
+        for i in 0..1032 {
+            fs::write(store.join(format!("{i:x}.json")), "{}").unwrap();
+        }
+        // Do not assume a directory traversal order. Put this project's
+        // newest entries beyond the first thousand in the observed order.
+        for (i, entry) in fs::read_dir(&store).unwrap().enumerate() {
+            let path = entry.unwrap().path();
+            let checkpoint = Checkpoint {
+                id: path.file_stem().unwrap().to_string_lossy().into_owned(),
+                root: if i < 1000 { "other".into() } else { root.to_string_lossy().into_owned() },
+                label: "test".into(), created_at: i as u64, status: "applied".into(), edits: vec![],
+            };
+            fs::write(path, serde_json::to_vec(&checkpoint).unwrap()).unwrap();
+        }
+        let summaries = list_checkpoints(&root, &store).unwrap();
+        assert_eq!(summaries.iter().map(|item| item.created_at).collect::<Vec<_>>(), (1002..1032).rev().collect::<Vec<u64>>());
+    }
+
     #[test]
     fn failed_batch_rolls_back_prior_writes_and_keeps_checkpoint() {
         let fixture = Fixture::new(); let root = fixture.root(); fs::write(root.join("a.ts"), "old").unwrap();

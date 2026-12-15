@@ -2,14 +2,14 @@ import { request } from '../native';
 import { reasoningBody, ReasoningRejectedError, type ReasoningRequest } from '../reasoning';
 import {toolDiagnostic} from '../tool-diagnostics';
 import {ToolCallStream, type ToolCall, type ToolDefinition} from './tool-call-stream';
-import {fitRequestContext,generationParameters,isContextOverflow,ContextCapacityError} from '../generation-policy';
+import {fitRequestContext,generationParameters,isContextOverflow,ContextCapacityError,DEFAULT_OUTPUT_TOKENS,MAX_OUTPUT_TOKENS} from '../generation-policy';
 import type {ModelContext} from '../model-context';
 import {capabilitiesFromMetadata,resolveModelCapabilities,countInputTokens,serviceURL,type CapabilityParams,type ModelCapabilities} from '../model-capabilities';
 import {contextBreakdown,materializeSections,selectRequestTools,type ContextSection,type ContextBreakdown} from '../request-context';
 import {estimateRequestTokens,requiredUserContext} from '../generation-policy';
 export type {ToolCall, ToolDefinition} from './tool-call-stream';
 
-export interface Attachment { name: string; type: string; dataUrl?: string; text?: string; error?: string; document?:import('../documents').AttachedDocument }
+export interface Attachment { id?: string; name: string; type: string; dataUrl?: string; text?: string; error?: string; document?:import('../documents').AttachedDocument }
 export type MessageContent = string | Array<{ type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }>;
 export interface ChatMessage { contextKind?:ContextSection['kind']; role: 'system' | 'user' | 'assistant' | 'tool'; content: MessageContent; tool_calls?:ToolCall[]; tool_call_id?:string; tool_name?:string; reasoning_content?:string; thinking?:string }
 export interface StreamParams extends CapabilityParams {
@@ -34,7 +34,10 @@ export interface StreamParams extends CapabilityParams {
 export interface RequestContextDiagnostic {reasoningSelection?:{choice:string;adapter?:string;parameters:Record<string,unknown>};estimatedInputTokens:number;requestedWindow?:number;outputLimit:number;modelMaximum?:number;allocatedWindow?:number;contextSource?:ModelContext['source'];inputBudget?:number;beforeCompactionTokens?:number;compacted?:boolean;requestBytes?:number;messageCount?:number;provider?:string;model?:string;availableWindow?:number;maxModelOutput?:number;reasoningReserve?:number;safetyReserve?:number;countSource?:string;breakdown?:ContextBreakdown;reductions?:string[];stopReason?:string;toolSupport?:string;imageSupport?:string}
 export interface StreamChunk { type: 'reasoning' | 'content' | 'tool_calls'; text: string; toolCalls?: ToolCall[] }
 export class OutputLimitError extends Error {
-  constructor(public provider:string,public outputTokens:number){super(`${provider}: достигнут лимит ${outputTokens} выходных токенов. Незавершённые вызовы не выполнены.`);this.name='OutputLimitError';}
+  constructor(public provider:string,public outputTokens:number,public nextBudget?:number){super(`${provider}: достигнут лимит ${outputTokens} выходных токенов. Незавершённые вызовы не выполнены.`);this.name='OutputLimitError';}
+}
+export class IncompleteStreamError extends Error {
+  constructor(){super('Поток Ollama оборвался без сообщения о завершении.');this.name='IncompleteStreamError';}
 }
 const tokenCalibration=new Map<string,number>();
 const systemUpperBounds=new Map<string,{tokens:number;expires:number}>();
@@ -132,14 +135,25 @@ export async function* streamChat(params: StreamParams): AsyncGenerator<StreamCh
   if(capacity.thinkingSupport===false&&params.reasoning?.choice&&params.reasoning.choice!=='auto'&&!['none','off'].includes(params.reasoning.choice))throw new Error('Модель не поддерживает запрошенный режим мышления. Выберите Авто или выключите мышление.');
   const thinking=extra.thinking as {type?:string;budget_tokens?:number}|undefined;
   const reasoningReserve=thinking?.type==='enabled'?thinking.budget_tokens||0:0;
-  const requested=params.overrides?.maxOutputTokens??Math.max(params.maxOutputTokens??params.responsePlan?.desiredOutputTokens??8192,typeof extra.max_tokens==='number'?extra.max_tokens:0,reasoningReserve?reasoningReserve+256:0);
+  const requestedFor=(budget:number)=>params.overrides?.maxOutputTokens??Math.max(budget,typeof extra.max_tokens==='number'?extra.max_tokens:0,reasoningReserve?reasoningReserve+256:0);
+  const budget=params.maxOutputTokens??params.responsePlan?.desiredOutputTokens??DEFAULT_OUTPUT_TOKENS;
+  const requested=requestedFor(budget);
   const minimum=reasoningReserve?reasoningReserve+256:128;
   const mandatory=[...systems];
   mandatory.push(...requiredUserContext(params.messages,question));
   const mandatoryEstimate=estimate(mandatory);
   const room=capacity.window-safety-mandatoryEstimate-512;
-  const target=Math.max(minimum,Math.min(requested,short?512:Math.floor(capacity.window/(requested>8192?2:params.responsePlan?.depth==='detailed'?3:4))));
-  const output=Math.floor(Math.min(requested,capacity.maxOutputTokens??Infinity,target,Math.max(minimum,room)));
+  const effectiveOutput=(limit:number)=>{
+    const target=Math.max(minimum,Math.min(limit,short?512:Math.floor(capacity.window/(limit>8192?2:params.responsePlan?.depth==='detailed'?3:4))));
+    return Math.floor(Math.min(limit,capacity.maxOutputTokens??Infinity,target,Math.max(minimum,room)));
+  };
+  const output=effectiveOutput(requested);
+  // A larger requested budget is useful only if it changes the limit on the wire.
+  const outputLimit=()=>{
+    const next=Math.min(MAX_OUTPUT_TOKENS,budget*2);
+    const grows=next>budget&&effectiveOutput(requestedFor(next))>output;
+    return new OutputLimitError(ollama?'Ollama':anthropic?'Anthropic':'OpenAI-compatible',output,grows?next:undefined);
+  };
   if(output<requested)reductions.push('Резерв генерации адаптирован к задаче и доступному окну.');
   const generation=generationParameters({endpoint:params.endpoint,model:params.model,reasoning:params.reasoning,simpleTask:params.simpleTask,maxOutputTokens:params.maxOutputTokens,adaptiveOutput:output,temperature:params.temperature,ollama,openai:capacity.outputParameter==='max_completion_tokens',inputCharacters:0,context:capacity});
   const inputBudget=Math.floor(Math.min(capacity.maxInputTokens??Infinity,capacity.window-output-safety)*pressure);
@@ -237,13 +251,17 @@ export async function* streamChat(params: StreamParams): AsyncGenerator<StreamCh
           if (!line.trim()) continue;
           const event = JSON.parse(line);
           if (event.error) {if(isContextOverflow(new Error(String(event.error))))throw new ContextCapacityError(capacity?.window??65536,String(event.error));throw new Error(String(event.error));}
-          if(event.done)recordUsage({inputTokens:event.prompt_eval_count,outputTokens:event.eval_count});
+          if(event.done===true)recordUsage({inputTokens:event.prompt_eval_count,outputTokens:event.eval_count});
           calls.add(event.message?.tool_calls, true);
           if (typeof event.message?.thinking === 'string' && event.message.thinking) yield { type: 'reasoning', text: event.message.thinking };
           if (typeof event.message?.content === 'string' && event.message.content) yield { type: 'content', text: event.message.content };
-          if (event.done) { if (event.done_reason === 'length') throw new OutputLimitError('Ollama',generation.maxOutputTokens); complete = true; yield* finishCalls(); return; }
+          if (event.done===true) { if (event.done_reason === 'length') throw outputLimit(); complete = true; yield* finishCalls(); return; }
         }
-        if (done) { yield* finishCalls(); return; }
+        if (done) {
+          // Keep the stricter unfinished-tool error. Plain text is partial too.
+          calls.finish(false);
+          throw new IncompleteStreamError();
+        }
         continue;
       }
       let boundary: number;
@@ -251,12 +269,12 @@ export async function* streamChat(params: StreamParams): AsyncGenerator<StreamCh
         const event = parseEvent(buffer.slice(0, boundary), calls,recordUsage);
         buffer = buffer.slice(boundary + 2);
         yield* event.chunks;
-        if(event.finish==='length')throw new OutputLimitError('OpenAI-compatible',generation.maxOutputTokens);
+        if(event.finish==='length')throw outputLimit();
         if (event.finish) complete = true;
         if (event.done) { complete = true; yield* finishCalls(); return; }
       }
       if (done) {
-        if (buffer.trim()) { const event = parseEvent(buffer,calls,recordUsage); yield* event.chunks; if(event.finish==='length')throw new OutputLimitError('OpenAI-compatible',generation.maxOutputTokens);if(event.done || event.finish) complete = true; }
+        if (buffer.trim()) { const event = parseEvent(buffer,calls,recordUsage); yield* event.chunks; if(event.finish==='length')throw outputLimit();if(event.done || event.finish) complete = true; }
         yield* finishCalls();
         return;
       }

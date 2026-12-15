@@ -5,12 +5,13 @@ export interface CodeFile { path: string; before: string | null; content: string
 export interface FileEdit { path: string; before: string | null; after: string }
 export interface CodeEntry { name: string; path: string; directory: boolean; size: number }
 export interface CodeRule { path: string; kind: 'instruction' | 'cursor' | 'skill'; scope: string; content: string }
-export interface CodeCheckpoint { id: string; root: string; label: string; createdAt: number; status: 'pending' | 'applied' | 'restored' | 'failed'; edits: FileEdit[] }
+export interface CodeCheckpoint { id: string; root: string; label: string; createdAt: number; status: 'pending' | 'applied' | 'restored' | 'partially_restored' | 'failed'; edits: FileEdit[] }
 export type CheckpointSummary = Omit<CodeCheckpoint, 'edits'> & { edits: Pick<FileEdit, 'path'>[] };
 export interface TerminalChunk { stream: 'stdout' | 'stderr'; text: string }
 export interface PythonFile { name: string; base64: string }
 export interface Execution { code: number | null; stdout: string; stderr: string; status: 'completed' | 'cancelled' | 'timeout'; truncated: boolean; elapsedMs: number; files?: PythonFile[] }
-export interface GitOverview { status: string; unstaged: string; staged: string }
+export interface GitOutput { text: string; truncated: boolean }
+export interface GitOverview { status: GitOutput; unstaged: GitOutput; staged: GitOutput }
 export interface CodeTask { id: string; text: string; done: boolean }
 export interface CodeEvent { id: string; time: number; kind: 'plan' | 'proposal' | 'apply' | 'restore' | 'terminal' | 'review' | 'error'; text: string }
 export interface CodingSession {

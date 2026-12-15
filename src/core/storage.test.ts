@@ -34,3 +34,10 @@ describe('durable local storage', () => {
     expect(vi.mocked(writeTextFile).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(rename).mock.invocationCallOrder[0]);
   });
 });
+
+it('distinguishes a missing browser workspace from a corrupted one', () => {
+  expect(legacyWorkspace().chats).toEqual({});
+  localStorage.setItem('ai-hub-workspace-v21', 'invalid');
+  expect(() => legacyWorkspace()).toThrow();
+  expect(localStorage.getItem('ai-hub-workspace-v21')).toBe('invalid');
+});

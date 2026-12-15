@@ -35,6 +35,24 @@ export function makeBudget(mode:ResearchMode,paidLimit:number):SearchBudget{
   // so the cap is sized with margin and must never block a live fallback.
   return {requests:0,paidRequests:0,maxRequests:MODE_LIMITS[mode].requests,maxPaid:Number.isFinite(paidLimit)?Math.max(0,Math.min(Math.floor(paidLimit),12)):0,attempts:0,maxAttempts:MODE_LIMITS[mode].requests*8,states:new Map()};
 }
+/** Reserve before yielding to the transport. Failed paid attempts also count. */
+export function reservePaidRequest(provider:string,budget:SearchBudget):boolean{
+  if(!SEARCH_PROVIDER_CAPABILITIES[provider]?.paid)return true;
+  if(budget.paidRequests>=budget.maxPaid)return false;
+  budget.paidRequests++;
+  return true;
+}
+
+/** Separate results and cooldowns for different connections without storing credentials in cache keys. */
+export async function searchConnectionId(settings:AppSettings):Promise<string>{
+  const {searxng,tavily,brave,serper}=settings.apiKeys;
+  const custom=settings.customSearch?.enabled?settings.customSearch:undefined;
+  if(!custom&&!tavily&&!brave&&!serper&&(!searxng||searxng===DEFAULT_SEARXNG_URL||searxng==='http://localhost:6080'))return 'local-default';
+  if(!crypto.subtle)return crypto.randomUUID(); // Never reuse another connection's results.
+  const config=JSON.stringify({searxng,tavily,brave,serper,custom});
+  const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(config));
+  return Array.from(new Uint8Array(digest),byte=>byte.toString(16).padStart(2,'0')).join('');
+}
 export function configuredProviders(settings:AppSettings,kind:SearchKind):string[]{
   const available=[...(settings.customSearch?.enabled&&kind==='web'?['custom']:[]),'searxng',...(kind==='web'?['purili']:[]),...['tavily','brave','serper'].filter(name=>settings.apiKeys[name]&&(kind==='web'||name!=='tavily')),...(kind==='web'?['duckduckgo']:[])];
   return settings.searchProvider!=='auto'&&available.includes(settings.searchProvider)?[settings.searchProvider,...available.filter(name=>name!==settings.searchProvider)]:available;
@@ -67,8 +85,10 @@ async function providerQuery(provider:string,query:string,kind:SearchKind,settin
   return rows(data.results);
 }
 async function queryProvider(provider:string,query:string,kind:SearchKind,settings:AppSettings,mode:ResearchMode,budget:SearchBudget,parent:AbortSignal,newsDays?:number):Promise<Row[]>{
-  parent.throwIfAborted();const paid=['tavily','brave','serper'].includes(provider);
-  const healthKey=provider+':'+kind+':'+(provider==='searxng'?settings.apiKeys.searxng||'':paid?settings.apiKeys[provider]:'');
+  parent.throwIfAborted();const paid=SEARCH_PROVIDER_CAPABILITIES[provider]?.paid;
+  const connection=paid||provider==='custom'||provider==='searxng'?await searchConnectionId(settings):'';
+  parent.throwIfAborted();
+  const healthKey=provider+':'+kind+':'+connection;
   const cachedKey=healthKey+':'+(newsDays||'general')+':'+query;const cached=cache.get(cachedKey);
   if(cached&&cached.until>Date.now()){budget.states.set(provider,cached.status);return cached.items;}
   const health=cooldown.get(healthKey);if(health&&health.until>Date.now()){budget.states.set(provider,health.status);return [];}
@@ -76,8 +96,8 @@ async function queryProvider(provider:string,query:string,kind:SearchKind,settin
   // Charge one budget request per provider query and refund it when the visit
   // fails outright: a failing front of the chain must not drain the shared
   // budget before the reserve providers run. Paid attempts are never refunded.
-  if(budget.requests>=budget.maxRequests||budget.attempts>=budget.maxAttempts||paid&&budget.paidRequests>=budget.maxPaid)return [];
-  budget.requests++;if(paid)budget.paidRequests++;let charged=!paid;
+  if(budget.requests>=budget.maxRequests||budget.attempts>=budget.maxAttempts||!reservePaidRequest(provider,budget))return [];
+  budget.requests++;let charged=!paid;
   while(attempts++<(paid?1:2)){
     // Real transport calls are counted separately and never refunded; the cap
     // only guards against runaway traffic and never blocks a live fallback.

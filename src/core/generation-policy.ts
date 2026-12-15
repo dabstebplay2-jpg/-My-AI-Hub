@@ -1,7 +1,7 @@
-import {reasoningBody,type ReasoningRequest} from './reasoning';
-import type {ChatMessage,ToolDefinition} from './providers/openai-compatible';
-import type {ModelContext} from './model-context';
-import {relevantExcerpts} from './research/excerpts';
+import { reasoningBody,type ReasoningRequest } from './reasoning';
+import type { ChatMessage,ToolDefinition } from './providers/openai-compatible';
+import type { ModelContext } from './model-context';
+import { relevantExcerpts } from './research/excerpts';
 
 export const DEFAULT_OUTPUT_TOKENS=8192;
 export const MAX_OUTPUT_TOKENS=32768;
@@ -99,7 +99,6 @@ export function fitRequestContext(messages:ChatMessage[],tools:ToolDefinition[],
     const toolSummary=available>=400?toolHistorySummary(older,question,Math.max(240,Math.floor(available*.5))):'';
     const oldDialog=ordinary.slice(0,-tailCount).map(message=>message.role+': '+contentText(message)).join('\n\n');
     const dialogSummary=oldDialog&&available>=600?relevantExcerpts(oldDialog,question,Math.max(120,Math.floor(available*.15))):'';
-    const summary=[toolSummary,dialogSummary?'[Выдержки из раннего диалога; исходная история сохранена]\n'+dialogSummary:''].filter(Boolean).join('\n\n');
     const tail=ordinary.slice(-tailCount).map(message=>({...message,content:message!==requiredUser&&typeof message.content==='string'?relevantExcerpts(message.content,question,Math.max(120,Math.floor(available*.25))):message.content,reasoning_content:undefined,thinking:undefined}));
     const paired=recent.map(message=>{
       if(message.role!=='tool')return {...message,content:contentText(message).slice(0,300),thinking:undefined,reasoning_content:preserveRecentReasoning?message.reasoning_content:undefined,tool_calls:message.tool_calls?.map(call=>({...call,function:{...call.function,arguments:compactArguments(call.function.arguments)}}))};

@@ -1,7 +1,7 @@
 import {streamChat,type ChatMessage,type StreamParams} from '../providers/openai-compatible';
-import {cleanSearchIntent,searchVersions} from '../search-policy';
+import {searchVersions} from '../search-policy';
 import {MODE_LIMITS,type ResearchMode,type SearchPlan} from './types';
-import {contextualWebIntent,webForbidden,topiclessResearchRequest} from '../web-intent';
+import {topiclessResearchRequest} from '../web-intent';
 import {analyzeIntent,entityNames,publicSearchText,type TaskIntent} from '../intent';
 import {systemTime,calendarAdd,type SystemTime} from '../time-context';
 import {containsName,extractTarget} from '../entity-target';
@@ -16,7 +16,6 @@ const TOPICS=[
   {name:'LM Studio',pattern:/lm\s*studio/i,query:/lm\s*studio/i},
   {name:'Minecraft',pattern:/minecraft|майнкрафт/i,query:/minecraft|майнкрафт/i},
 ];
-const words=(value:string)=>(value.toLowerCase().match(/[\p{L}\d]{4,}/gu)||[]).filter(word=>!['найди','покажи','ноября','года','самые','информация','информацию','сравни','популярные','популярных','источниками','описаниями'].includes(word));
 export function topicEntities(question:string):string[]{const found=TOPICS.filter(topic=>topic.pattern.test(question)).map(topic=>topic.name);if(/флинс|flins/i.test(question))found.push('Flins');return [...new Set([...found,...entityNames(question).map(e=>e.name)])];}
 const FILLER=new Set(('найди найдика поищи искать ищи найди найти информация информацию информации актуальные актуальных актуальную актуальный свежие свежих более свежий последние последнюю последние неделю недели сегодня вчера эту этой сейчас помоги помогите пожалуйста привет расскажи проверь сравни подробное подробно кратко сделай варианты данные источники источниками искать поиск новости новостей news latest current recent information find search please help build guide best updated official documentation this week last the and for with from about after before ноября ноябрь года дней нужные нужную нужны нет уточнение').split(' '));
 export function searchTerms(value:string):string{
@@ -79,7 +78,7 @@ export function fallbackPlan(question:string,history:ChatMessage[]=[],mode:Resea
   const queryTopic=intent.split(/;\s*(?:уточнение:\s*)?/u).filter(part=>!topiclessResearchRequest(part)).map(searchTerms)
     .join(' ').replace(/\b(?:пожалуйста|можешь|можете|мне|нам|сейчас|недавно|вышло|вышла|вышел|обновление|обновилась|обновился|теперь|по|информацию|информация|информации|подробно|перед\s+ответом)\b/giu,' ')
     .replace(/\s+/g,' ').replace(/^[\s,;.!?]+|[\s,;.!?]+$/g,'').trim();
-  const stamp=[month,year].filter(Boolean).join(' ');let queries=[queryTopic.replace(/^(?:пожалуйста[,\s]+)?(?:найди|поищи|покажи|расскажи|проверь)(?:\s+в\s+интернете)?[,\s:]+/iu,'').slice(0,400)];
+  const stamp=[month,news&&asOf?asOf.slice(0,4):year].filter(Boolean).join(' ');let queries=[queryTopic.replace(/^(?:пожалуйста[,\s]+)?(?:найди|поищи|покажи|расскажи|проверь)(?:\s+в\s+интернете)?[,\s:]+/iu,'').slice(0,400)];
   const ranking=/популяр|рейтинг|top\b|ranking|лучши/i.test(intent);const comparison=/сравни|сравнен|compare|versus|\bvs\b/i.test(intent);
   if(task.exploratory){
     const topic=(searchTerms(queryTopic)||searchTerms(intent)).replace(/^(?:найди|поищи|ищи|расскажи|find|search|tell\s+me)\s+/iu,'').trim();
@@ -154,7 +153,7 @@ export function distinctQueries(queries:string[],limit:number):string[]{
   }return kept;
 }
 export async function planSearch(question:string,history:ChatMessage[],mode:ResearchMode,model?:Omit<StreamParams,'messages'>,task?:TaskIntent):Promise<SearchPlan>{
-  const plan=fallbackPlan(question,history,mode,task?.clock,task);if(!model||mode==='fast'||!plan.intent||plan.task?.complexity==='simple'||plan.task?.ambiguity||plan.task?.ambiguity)return plan;
+  const plan=fallbackPlan(question,history,mode,task?.clock,task);if(!model||mode==='fast'||!plan.intent||plan.task?.complexity==='simple'||plan.task?.ambiguity)return plan;
   let answer='';
   try{
     const signal=model.signal?AbortSignal.any([model.signal,AbortSignal.timeout(10000)]):AbortSignal.timeout(10000);

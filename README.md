@@ -19,7 +19,7 @@ The React and TypeScript frontend is built with Vite and runs in a Tauri 2 WebVi
 - Windows 10 or 11 x64 with Microsoft Edge WebView2 Runtime.
 - Node.js and npm. The Windows validation environment used Node.js 26.
 - Rust with the stable MSVC toolchain and the `x86_64-pc-windows-msvc` target. Install the Microsoft C++ build tools and Windows SDK.
-- Optional Docker with Linux containers. For Python workflows, pull `python:3.12-slim`. Docker Compose is optional for running SearXNG.
+- Optional Docker Desktop with Linux containers for the [Python tools](#python-tools). Docker Compose is optional for running SearXNG.
 - A configured model endpoint for model-dependent features and a configured search provider for web research. Keep credentials in the application or in ignored local configuration.
 
 ## Setup and development
@@ -33,7 +33,30 @@ npm run tauri:dev
 
 You can also run `Start-DabsteB.cmd` after installing the dependencies. `npm run dev` starts the browser frontend for UI work. Use the Tauri command for features that require native IPC.
 
-To run the optional SearXNG service, copy `searxng-config/settings.example.yml` to `searxng-config/settings.yml`, configure a local secret, then run `docker compose up -d`. Docker Compose and search-provider configuration are independent of normal frontend compilation.
+To run the optional SearXNG service, copy `searxng-config/settings.example.yml` to `searxng-config/settings.yml`, configure a local secret, then run `docker compose up -d`. When this settings file exists, the Windows launcher also tries to start this project's SearXNG service using Compose. Start Docker Desktop separately.
+
+## Python tools
+
+Start Docker Desktop in Linux container mode. From the repository root in PowerShell, prepare the images you need for Windows x64.
+
+```powershell
+# Standard library for the terminal and chat
+docker pull python:3.12-slim
+
+# Chat data mode for spreadsheets, images and plots
+docker build --platform linux/amd64 -t dd-execution:3 docker/python-data
+docker run --rm --network none dd-execution:3 python -I -B -c "import pandas, openpyxl, PIL, matplotlib.pyplot"
+```
+
+The [data image](docker/python-data/Dockerfile) pins the Python base by digest and checks the hashes of all [Linux amd64 wheels](docker/python-data/requirements.txt). Building requires access to Docker Hub and PyPI. The chat checks local tags when selecting Python tools and offers only installed modes. It never pulls Python images during execution. After adding an image, send a new request to refresh the available modes.
+
+On a network with a private certificate authority, add `--secret id=pip_ca,src=path/to/ca-bundle.pem` to the build command. BuildKit mounts the trusted CA bundle only during package installation.
+
+To verify a spreadsheet export with the actual runner, run the opt-in test after building the data image.
+
+```powershell
+cargo test --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/Cargo.toml structured_python_data_image_exports_xlsx -- --ignored
+```
 
 ## Build and tests
 

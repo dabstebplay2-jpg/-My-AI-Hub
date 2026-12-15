@@ -1,7 +1,7 @@
 import type {AppSettings} from '../types';
 import type {ChatMessage,StreamParams} from '../providers/openai-compatible';
 import {planSearch,queryRelevant} from './planner';
-import {makeBudget,searchWeb,searchMedia,resetSearchCaches} from './providers';
+import {makeBudget,searchWeb,searchMedia,resetSearchCaches,searchConnectionId} from './providers';
 import {canonicalPublic,rankSources} from './ranking';
 import {readPublicPage} from './reader';
 import {pool,fetchPublic,type PublicFetcher} from './public-network';
@@ -13,6 +13,7 @@ import {searchVersions} from '../search-policy';
 import {matchTarget} from '../entity-target';
 import {subjectExtractionReady} from './subject-answer';
 import {webForbidden} from '../web-intent';
+import {readCitations} from './citations';
 
 export interface ResearchOptions {question:string;requestText?:string;task?:import('../intent').TaskIntent;history?:ChatMessage[];mode:ResearchMode;settings:AppSettings;signal:AbortSignal;model?:Omit<StreamParams,'messages'>;queries?:string[];onUpdate?:(report:ResearchReport)=>void;fetcher?:PublicFetcher;refresh?:boolean;maxRequests?:number}
 const reportCache=new Map<string,{until:number;report:ResearchReport}>();
@@ -49,7 +50,9 @@ export async function runResearch(options:ResearchOptions):Promise<ResearchRepor
   if(options.refresh)resetSearchCaches();
   const policy={...defaultSearchOptions,...settings.searchOptions};const configuredLimit=Number(settings.searchOptions?.sourceLimit);const limit=Number.isFinite(configuredLimit)&&configuredLimit>=3?Math.max(3,Math.min(Math.round(configuredLimit),60)):MODE_LIMITS[mode].sources;
   const signal=AbortSignal.any([options.signal,AbortSignal.timeout(MODE_LIMITS[mode].seconds*1000)]);
-  const cacheKey=JSON.stringify({question,timeRange:options.task?.time,queries:options.queries,mode,limit,provider:settings.searchProvider,searxng:settings.apiKeys.searxng,enabledTools:settings.enabledTools,media:[policy.includeImages,policy.includeVideos],history:options.history?.slice(-2)});
+  const connection=await searchConnectionId(settings);
+  signal.throwIfAborted();
+  const cacheKey=JSON.stringify({question,timeRange:options.task?.time,queries:options.queries,mode,limit,provider:settings.searchProvider,connection,paidLimit:policy.paidRequestLimit,enabledTools:settings.enabledTools,media:[policy.includeImages,policy.includeVideos],history:options.history?.slice(-2)});
   const cached=!options.refresh&&reportCache.get(cacheKey);
   if(cached&&cached.until>Date.now()){const report=structuredClone(cached.report);report.fromCache=true;options.onUpdate?.(report);return report;}
   const plan=await planSearch(question,options.history||[],mode,options.model?{...options.model,signal}:undefined,options.task);
@@ -188,8 +191,11 @@ export function researchContext(report:ResearchReport,local=false):string{
   lines.push('Ответь непосредственно на вопрос, проверяемые утверждения сопровождай [номер](URL) из списка. Не придумывай факты, даты, ссылки или обложки. Если подтверждений меньше запрошенного, перечисли подтверждённое и объясни пробел. Графики допустимы только по явно указанным числам, метрикам и источникам. Повторный поиск тех же данных не нужен.');
   return lines.filter(Boolean).join('\n\n').slice(0,budget);
 }
-export function auditCitations(answer:string,report:ResearchReport):string[]{
-  const allowed=new Set(report.sources.map(source=>canonicalPublic(source.url)));const unverified=[...answer.matchAll(/\[[^\]]+\]\((https?:\/\/[^\s)]+)\)/g)].map(match=>match[1]).filter(url=>!allowed.has(canonicalPublic(url))&&!report.images.some(image=>canonicalPublic(image.sourceUrl)===canonicalPublic(url))&&!report.videos.some(video=>canonicalPublic(video.url)===canonicalPublic(url)));
+export function auditCitations(answer:string,report:ResearchReport,urls=readCitations(answer).urls):string[]{
+  const allowed=new Set(report.sources.map(source=>canonicalPublic(source.url)));
+  for(const media of report.images)allowed.add(canonicalPublic(media.sourceUrl));
+  for(const video of report.videos)allowed.add(canonicalPublic(video.url));
+  const unverified=urls.filter(url=>{const key=canonicalPublic(url);return !key||!allowed.has(key);});
   return [...new Set(unverified)];
 }
 export function resetResearchCache():void{reportCache.clear();}

@@ -30,7 +30,7 @@ export function routeRequest(text: string, forceSearch: boolean): Route {
     ||command.match(/^(?:что\s+(?:находится|есть|лежит)|какие\s+(?:есть\s+)?файлы)\s+в\s+папке\s+(.+)$/i);
   if(folder){const path=target(folder[1]);return {kind:'tool',tool:'list_files',args:{path:/^(?:загрузк[иа]|загрузок|downloads)$/i.test(path)?'@downloads':path}};}
   const calculation=command.match(/^(?:посчитай|вычисли|рассчитай|calculate)\s*:?\s+(.+)$/is);
-  if(calculation)return {kind:'tool',tool:'calculate',args:{expression:calculation[1]}};
+  if(calculation)return {kind:'tool',tool:'calculate',args:{expression:calculation[1].replace(/[?!]+$/, '').trim()}};
   const numeric=command.match(/^(?:сколько\s+(?:будет|равно)|чему\s+равно|what\s+is)\s+([\d\s.,()+*/×÷^%=\-]+?)[?!]?$/iu);
   if(numeric)return {kind:'tool',tool:'calculate',args:{expression:numeric[1].trim()}};
   const page=command.match(/^(?:(?:можешь(?:\s+ли\s+ты)?|можете|пожалуйста)[,\s]+)*(?:прочитай|прочесть|прочитать|открой|открыть|изучи|изучить|посмотри|посмотреть|read|summarize)[,\s]+(?:пожалуйста[,\s]+)?(?:(?:эту?|этот|данную|мне)\s+)?(?:(?:страницу|статью|ссылку|сайт)\s*)?:?\s*(https?:\/\/[^\s<>"»]+)/i)

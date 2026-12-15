@@ -4,26 +4,26 @@
 // читается и изменяется через ChatControllerHost. Desktop (App.tsx) и будущие
 // транспорты вызывают один и тот же контроллер — второй реализации агента нет.
 import {getProvider, allProviders} from '../config/providers';
-import {requireModelConnection, modelKey, modelRef, modelRequest, type ProviderCatalog} from './model-catalog';
+import {requireModelConnection, modelRef, modelRequest, type ProviderCatalog} from './model-catalog';
 import {executeTool, type ToolResult} from './tools';
-import {messageText, withAttachments, routeRequest} from './router';
+import {messageText, withAttachments, routeRequest, type Route} from './router';
 import {relevantMemory, type ContextSection} from './request-context';
 import {resolveModelCapabilities, capabilityKey} from './model-capabilities';
 import {simpleFileTask, requestedWordRange} from './generation-policy';
-import {attachmentContext} from './documents';
+import {attachmentContext, identifyAttachments} from './documents';
 import {relevantExcerpts} from './research/excerpts';
 import {normalizeSearchMode, resolveRequest, type SearchMode} from './auto-route';
 import {webPolicy} from './web-intent';
 import {DEFAULT_SETTINGS,errorMessage, type ActivityStep, type AppSettings, type AppState, type ChatSession} from './types';
 import type {RealModelBoundary} from './real-model-boundary';
-import {newChat, projectContext} from './workspace';
+import {newChat, forkChat, projectContext} from './workspace';
 import {chatArtifacts} from './artifacts';
 import {reasoningBody, reasoningKey} from './reasoning';
 import {learnMemories, recallChats, wantsRecall, suggestMemories} from './memory';
 import {runHttpTool} from './custom-tools';
 import {prepareChatEnvironment, runChatTerminalTask} from './chat-terminal';
 import {streamToolAgent, AgentLimitError, agentRoundLimit} from './tool-agent';
-import {chatToolDefinitions, chatCapabilityDiagnostics, executeChatTool, type ChatToolRuntime} from './chat-tools';
+import {preparePythonTools, chatToolDefinitions, chatCapabilityDiagnostics, executeChatTool, type ChatToolRuntime} from './chat-tools';
 import {executeApprovedCommand, executeApprovedFile, executeApprovedPython} from './approved-command';
 import {planNativeFile} from './native-file-plan';
 import {createResearchRunner, mergeResearchMedia} from './research/session';
@@ -76,8 +76,8 @@ export interface ChatRunInput {
 }
 
 export interface ChatRunHandle { cancel():void; getRunId():string|undefined }
-export type ChatRunAdmission = ChatRunHandle & ({status:'ACCEPTED';done:Promise<void>} | {status:'BUSY'|'EMPTY'});
-type ActiveRun={execution:ReturnType<typeof newExecution>;controller:AbortController};
+export type ChatRunAdmission = ChatRunHandle & ({status:'ACCEPTED';done:Promise<void>;submitted:Promise<boolean>} | {status:'BUSY'|'EMPTY'});
+type ActiveRun={submitted:(ok:boolean)=>void;execution:ReturnType<typeof newExecution>;controller:AbortController};
 
 export interface ApprovalMeta {chatId:string; index:number; runId:string}
 export type ApprovalLifecycle =
@@ -123,21 +123,27 @@ export class ChatController {
     if(this.active||(!input.text.trim()&&!input.attachments.length)) {
       return {status:this.active?'BUSY':'EMPTY',cancel:()=>{},getRunId:()=>undefined};
     }
-    const owner:ActiveRun={execution:newExecution(),controller:new AbortController()};
+    // Reservation during consent is not submission. Keep the composer intact until
+    // the user message actually enters the conversation.
+    let markSubmitted!:(ok:boolean)=>void;
+    const submitted=new Promise<boolean>(resolve=>{markSubmitted=resolve;});
+    const owner:ActiveRun={submitted:markSubmitted,execution:newExecution(),controller:new AbortController()};
     this.active=owner;
     const done=this.execute(input,owner).catch(error=>{
       if(!owner.controller.signal.aborted)this.host.onError(errorMessage(error));
     }).finally(()=>{
+      owner.submitted(false);
       if(this.active===owner)this.active=null;
     });
-    return {status:'ACCEPTED',done,getRunId:()=>owner.execution.id,cancel:()=>{
+    return {status:'ACCEPTED',done,submitted,getRunId:()=>owner.execution.id,cancel:()=>{
       if(this.active===owner)owner.controller.abort();
     }};
   }
 
   private async execute(input:ChatRunInput,owner:ActiveRun):Promise<void>{
     const runController=owner.controller;
-    const {text,attachments}=input;
+    const {text}=input;
+    const attachments=identifyAttachments(input.attachments);
     const search=input.search;
     const editIndex=input.editIndex;
     const regenerate=input.regenerate??false;
@@ -170,7 +176,17 @@ export class ChatController {
     try{if(!isolated)requireModelConnection({connectionId:provider.id,modelId:model},allProviders());}catch(e){host.onError(errorMessage(e));return;}
     const catalogModel=models.find(p=>p.id===provider.id)?.models.find(m=>m.modelId===model);
     if(catalogModel?.purposes.length&&!catalogModel.purposes.includes('chat')){host.onError('Эта модель не предназначена для текстового чата. Выберите текстовую модель или отдельный инструмент генерации медиа.');return;}
-    const original = {...(activeChat || newChat(snapshot.activeProjectId)),modelSelection:modelRef(provider.id,model)};
+    if (activeChatId && !activeChat) { host.onError('Чат уже удалён.'); return; }
+    if (editIndex!==undefined && (!Number.isInteger(editIndex) || activeChat?.messages[editIndex]?.role!=='user')) {
+      host.onError('Исходное сообщение недоступно.'); return;
+    }
+    if (regenerate && (editIndex===undefined || activeChat?.messages[editIndex+1]?.role!=='assistant')) {
+      host.onError('Ответ для повтора недоступен.'); return;
+    }
+    // Preserve the entire source chat, including manual edits and pending files.
+    // The branch carries the original answer only until its evidence is reused.
+    const source=regenerate && activeChat && editIndex!==undefined ? forkChat(activeChat,editIndex+1) : activeChat;
+    const original = {...(source || newChat(snapshot.activeProjectId)),modelSelection:modelRef(provider.id,model)};
     const scopeProject = original.projectId ? snapshot.projects[original.projectId] : undefined;
     const toolDirectory = scopeProject ? scopeProject.directory : directory;
     const index = editIndex ?? original.messages.length;
@@ -187,24 +203,38 @@ export class ChatController {
       host.onError(unverifiedOperationMessage);
       return;
     }
-    const localResponse=!!directSearch||intent.goal==='clock'||intent.goal==='calculation'&&settings.enabledTools.calculate&&routeRequest(text,false).kind==='tool'||!!intent.ambiguity;
+    const explicitRoute=routeRequest(text,false);
+    const localCalculation=!isolated && intent.goal==='calculation' && settings.enabledTools.calculate && explicitRoute.kind==='tool' && explicitRoute.tool==='calculate';
+    const localResponse=!!directSearch||intent.goal==='clock'||localCalculation||!!intent.ambiguity;
     if(!localResponse&&reasoningState.loading&&settings.reasoningPreferences?.[reasoningKey(provider.id,model)]?.choice&&settings.reasoningPreferences[reasoningKey(provider.id,model)].choice!=='auto'){host.onError('Проверяются сохранённые параметры мышления. Дождитесь проверки или явно выберите Авто.');return;}
     const recall = settings.memoryEnabled!==false && wantsRecall(text);
     const recallScope = /\bthis project\b|(?:^|\s)в\s+(?:этом|текущем)\s+проекте/iu.test(text) ? original.projectId : undefined;
-    const recalled = recall ? recallChats(snapshot.chats,text,original.id,recallScope) : [];
+    const recalled = recall ? recallChats(snapshot.chats,text,activeChat?.id??original.id,recallScope) : [];
     const memoryContext = settings.memoryEnabled!==false ? relevantMemory(snapshot.memories||[],text) : '';
-    const localMaterials=attachments.length+Object.values(original.attachments).reduce((sum,files)=>sum+files.length,0)+(scopeProject?.documents.length||0)+Object.values(original.fileContents).filter(Boolean).length+Object.values(original.pythonFiles||{}).flat().length+Object.values(original.executions||{}).filter(run=>run.events.some(event=>['read_file','list_files','local_search','run_command','run_python'].includes(event.payload.tool||'')&&event.payload.result)).length+recalled.length+Number(!!memoryContext);
-    const mayReadLocal=intent.groups.includes('files')||intent.groups.includes('documents')||!!toolDirectory&&/проект|репозитор|исходник|\bcode\b/iu.test(text);
+    // Older coding sessions store raw command output without a typed tool event.
+    // Count the data that can reach the prompt, including legacy observations.
+    const localMaterials=attachments.length
+      + Object.values(original.attachments).reduce((sum,files)=>sum+files.length,0)
+      + (scopeProject?.documents.length||0)
+      + Object.values(original.fileContents).filter(Boolean).length
+      + Object.values(original.pythonFiles||{}).flat().length
+      + Object.keys(original.dynamicValues||{}).filter(key=>Number(key.split(':')[0])<index).length
+      + Object.keys(original.artifactEdits).filter(key=>Number(key.split(':')[0])<index).length
+      + Object.entries(original.toolContexts).filter(([i,value])=>value.trim() && (Number(i)<index || (regenerate && Number(i)===assistantIndex))).length
+      + Object.values(original.executions||{}).filter(run=>run.events.some(event=>['read_file','list_files','local_search','run_command','run_python'].includes(event.payload.tool||'')&&event.payload.result)).length
+      + recalled.length + Number(!!memoryContext);
+    const mayReadLocal=usesLocalData(explicitRoute)||intent.groups.includes('files')||intent.groups.includes('documents')||!!toolDirectory&&/проект|репозитор|исходник|\bcode\b/iu.test(text);
     if(!localResponse&&!localProvider(provider.endpoint)&&(localMaterials||mayReadLocal)&&!externalConsent){
       const editing=regenerate?null:{index:editIndex,text,attachments,search};
       externalConsent=await requestConsent(host,{provider:provider.name,count:localMaterials||1,editing,signal:runController.signal});
       runController.signal.throwIfAborted();
-      if(!externalConsent){host.onEditing(editing);return;}
+      if(!externalConsent){if(input.source!=='ui')host.onEditing(editing);return;}
     }
     if(!localResponse&&!isolated){
       try { reasoningBody(provider.endpoint, model, reasoningState.config,provider.id); } catch (error) { host.onError(errorMessage(error)); return; }
       try { requireModelConnection(original.modelSelection,allProviders(),settings.apiKeys); } catch(error) { host.onError(errorMessage(error)); host.onRequestSettings(); return; }
     }
+    if (activeChat && !host.getState().chats[activeChat.id]) { host.onError('Чат уже удалён.'); return; }
     const responsePlan=responsePolicy(intent,settings.responseDepth,original.style,settings.responseInstructions);
     let execution=owner.execution;
     const inherited=sourceRun;
@@ -229,6 +259,7 @@ export class ChatController {
       messages: [...original.messages.slice(0, index), { role: 'user', content: text || 'Проанализируй вложения.' }, { role: 'assistant', content: '' }],
       attachments: { ...truncateRecord(original.attachments, index), [index]: attachments },
       fileContents: truncateRecord(original.fileContents, index),
+      media: truncateRecord(original.media||{}, index),
       reasonings: truncateRecord(original.reasonings, index), sources: truncateRecord(original.sources, index),
       steps: truncateRecord(original.steps, index), searchModes: { ...truncateRecord(original.searchModes, index), [index]: search },
       executions:{...truncateRecord(original.executions||{},index),[assistantIndex]:execution},
@@ -241,6 +272,7 @@ export class ChatController {
       artifactEdits: Object.fromEntries(Object.entries(original.artifactEdits).filter(([id]) => Number(id.split(':')[0]) < index)),
     };
     host.update(previous => ({ ...previous, chats: { ...previous.chats, [chatId]: chat }, ...(input.source&&input.source!=='ui'?{}:{activeChatId: chatId}) }));
+    owner.submitted(true);
     const publishEvent=(event:ExecutionEvent)=>{
       const clean=redactExecutionEvent(event,secrets());
       execution=upsertExecution(execution,clean);
@@ -316,6 +348,7 @@ export class ChatController {
       }),signal:runController.signal,simpleTask:simpleFileTask(text) };
       const diagnosticOnly=async()=>{throw new Error('Диагностика не выполняет команды.');};
       const registryRuntime:ChatToolRuntime={isolatedFiles:isolated?.files,settings:()=>host.settings(),directory:toolDirectory,signal:runController.signal,mode:conversationMode,regenerate,searchEnabled:!webOff&&!networkPolicy.forbidden,webForbidden:webOff||networkPolicy.forbidden,webPolicy:networkPolicy,groups:new Set(isolated?['files']:intent.groups),command:diagnosticOnly,python:isTauri()?diagnosticOnly:undefined};
+      await preparePythonTools(registryRuntime);
       publishEvent({id:execution.id+':capabilities',runId:execution.id,type:'system',status:'completed',timestamp:Date.now(),payload:{summary:'Доступность инструментов',result:JSON.stringify({searchMode:normalizeSearchMode(search),researchMode,webPolicy:networkPolicy,webPermission:'read-only; «Доступ» управляет командами и записью файлов',registry:chatCapabilityDiagnostics(registryRuntime)})}});
       if(!isolated&&intent.ambiguity){host.updateChat(chatId,current=>({...current,messages:current.messages.map((m,i)=>i===assistantIndex?{role:'assistant',content:intent.ambiguity!.question}:m)}));return;}
       if(!isolated&&intent.goal==='clock'){
@@ -323,12 +356,17 @@ export class ChatController {
         const value=/врем|час|\btime\b/i.test(text)?new Intl.DateTimeFormat(locale,{timeZone:intent.clock.timeZone,hour:'2-digit',minute:'2-digit',second:'2-digit'}).format(date):new Intl.DateTimeFormat(locale,{timeZone:intent.clock.timeZone,day:'numeric',month:'long',year:'numeric',weekday:'long'}).format(date);
         host.updateChat(chatId,current=>({...current,messages:current.messages.map((m,i)=>i===assistantIndex?{role:'assistant',content:value+' · '+intent.clock.timeZone}:m),generationModels:{...current.generationModels,[assistantIndex]:{provider:'DabsteB',model:'Системное время'}}}));return;
       }
-      const arithmetic=routeRequest(text,false);
-      if(!isolated&&intent.goal==='calculation'&&settings.enabledTools.calculate&&arithmetic.kind==='tool'&&arithmetic.tool==='calculate'){
-        const id=execution.id+':calculate';publishEvent({id,runId:execution.id,type:'tool',status:'running',timestamp:Date.now(),payload:{summary:'Локальное вычисление',tool:'calculate',arguments:arithmetic.args}});
-        const result=await executeTool('calculate',arithmetic.args,toolDirectory,settings,runController.signal);
-        publishEvent({id,runId:execution.id,type:'tool',status:result.ok?'completed':'error',timestamp:Date.now(),payload:{summary:'Локальное вычисление',tool:'calculate',arguments:arithmetic.args,...(result.ok?{result:result.text}:{error:result.text})}});
-        if(result.ok){outcome='completed';host.updateChat(chatId,current=>({...current,messages:current.messages.map((m,i)=>i===assistantIndex?{role:'assistant',content:result.text.replace(/^.*\s=\s/s,'')}:m),generationModels:{...current.generationModels,[assistantIndex]:{provider:'DabsteB',model:'Локальный калькулятор'}}}));return;}
+      if(localCalculation){
+        const id=execution.id+':calculate';publishEvent({id,runId:execution.id,type:'tool',status:'running',timestamp:Date.now(),payload:{summary:'Локальное вычисление',tool:'calculate',arguments:explicitRoute.args}});
+        const result=await executeTool('calculate',explicitRoute.args,toolDirectory,settings,runController.signal);
+        publishEvent({id,runId:execution.id,type:'tool',status:result.ok?'completed':'error',timestamp:Date.now(),payload:{summary:'Локальное вычисление',tool:'calculate',arguments:explicitRoute.args,...(result.ok?{result:result.text}:{error:result.text})}});
+        outcome=result.ok?'completed':'error';
+        const answer=result.ok?result.text.replace(/^.*\s=\s/s,''):result.text;
+        host.updateChat(chatId,current=>({...current,
+          messages:current.messages.map((m,i)=>i===assistantIndex?{role:'assistant',content:answer}:m),
+          generationModels:{...current.generationModels,[assistantIndex]:{provider:'DabsteB',model:'Локальный калькулятор'}},
+        }));
+        return;
       }
       if(intent.complexity==='complex')publishEvent({id:execution.id+':intent',runId:execution.id,type:'system',status:'completed',timestamp:Date.now(),payload:{summary:'План задачи подготовлен',result:JSON.stringify({goal:intent.goal,aspects:intent.aspects,timeRange:intent.time,revision:intent.revision})}});
       let toolContext = regenerate?responseToolContext(original.toolContexts[assistantIndex]||'',intent.groups.includes('interactive')):'';
@@ -358,15 +396,36 @@ export class ChatController {
       let completedSearch: {args:Record<string,unknown>;text:string}|undefined;
       if(recall){step('action','Поиск по истории чатов');toolContext=recalled.length?recalled.map(hit=>'[Чат: '+hit.title+'](#chat-'+hit.chatId+')\n'+hit.text).join('\n\n'):'В других чатах совпадений не найдено.';step('observation',recalled.length?'Найдено фрагментов: '+recalled.length:toolContext);}
       const customMatch=!isolated&&text.match(/^\/tool\s+(\S+)\s+([\s\S]+)$/);
-      const custom=customMatch&&settings.customTools?.find(tool=>tool.id===customMatch[1]&&tool.enabled);
-      if(customMatch&&!custom)throw new Error('Инструмент не найден или выключен.');
-      if(custom){if(conversationMode==='plan'&&custom.method==='POST')throw new Error('В режиме планирования POST-инструменты не выполняются. Вернитесь к обычному чату.');step('action','Инструмент: '+custom.name);const output=await runHttpTool(custom,customMatch![2],runController.signal);toolContext=JSON.stringify(output).slice(0,40000);step('observation',toolContext.slice(0,1000));}
+      if(customMatch){
+        if(regenerate||resumed||recoveryReadOnly){
+          const saved=original.toolContexts[resumeIndex??assistantIndex];
+          if(!saved)throw new Error('Сохранённого результата нет. Для нового вызова отправьте команду отдельно.');
+          toolContext=saved;
+          step('observation','Использован сохранённый результат. Инструмент повторно не вызывался.');
+        }else{
+          const custom=settings.customTools?.find(tool=>tool.id===customMatch[1]&&tool.enabled);
+          if(!custom)throw new Error('Инструмент не найден или выключен.');
+          if(conversationMode==='plan'&&custom.method==='POST')throw new Error('В режиме планирования POST-инструменты не выполняются. Вернитесь к обычному чату.');
+          step('action','Инструмент: '+custom.name);
+          const output=await runHttpTool(custom,customMatch[2],runController.signal);
+          toolContext=JSON.stringify(output).slice(0,40000);
+          // Record the receipt before capability checks, cancellation or model failure.
+          host.updateChat(chatId,current=>({...current,toolContexts:{...current.toolContexts,[assistantIndex]:toolContext}}));
+          step('observation',toolContext.slice(0,1000));
+        }
+      }
       const modelCapabilities=isolated?isolated.model.capabilities:await resolveModelCapabilities(params);
       const supportsTools=modelCapabilities.adapterTools&&modelCapabilities.toolSupport!==false;
       const artifactTask=Object.values(chat.pythonFiles||{}).flat().some(file=>intent.question.toLowerCase().includes(file.name.toLowerCase()));
       const pythonTask=isTauri()&&(artifactTask||pythonWorkRequested(intent.question));
       if(pythonTask&&!supportsTools)throw new Error('Для запуска Python выберите модель со структурированными вызовами инструментов.');
-      const resolved = isolated||recall||custom||pythonTask?{kind:'chat' as const}:await resolveRequest(text,normalizeSearchMode(search),params,attachments.length>0,original.messages.slice(0,index),supportsTools,intent);
+      const resolved = isolated||recall||customMatch||pythonTask?{kind:'chat' as const}:await resolveRequest(text,normalizeSearchMode(search),params,attachments.length>0,original.messages.slice(0,index),supportsTools,intent);
+      // Follow-ups can resolve to a previous file request even without an explicit path.
+      if(usesLocalData(resolved)&&!localProvider(provider.endpoint)&&!externalConsent){
+        externalConsent=await requestConsent(host,{provider:provider.name,count:1,editing:null,signal:runController.signal});
+        runController.signal.throwIfAborted();
+        if(!externalConsent)throw new Error('Доступ к локальным материалам отменён. Данные не передавались.');
+      }
       const writing=resolved.kind==='terminal'||resolved.kind==='tool'&&resolved.tool==='create_file';
 
       // Native tool-capable providers choose their own filesystem calls. Legacy Anthropic routing stays intact.
@@ -455,7 +514,7 @@ export class ChatController {
         {id:'attachments',kind:'attachment',text:attachmentContext(attachments)},
         {id:'memory',kind:'memory',text:memoryContext},
         {id:'project',kind:'project',text:scopeProject?projectContext({...scopeProject,instructions:''}):''},
-        {id:'dynamic',kind:'artifact',text:original.dynamicValues&&Object.keys(original.dynamicValues).length?JSON.stringify(original.dynamicValues):''},
+        {id:'dynamic',kind:'artifact',text:chat.dynamicValues&&Object.keys(chat.dynamicValues).length?JSON.stringify(chat.dynamicValues):''},
         {id:'artifacts',kind:'artifact',text:Object.keys(chat.artifactEdits).length?chatArtifacts(chat).filter(artifact=>Object.hasOwn(chat.artifactEdits,artifact.id)).map(artifact=>'['+artifact.name+']\n'+artifact.content).join('\n\n'):''},
         {id:'system-result',kind:'results',text:toolContext&&!(completedSearch&&supportsTools)?toolContext:''},
       ];
@@ -467,6 +526,7 @@ export class ChatController {
       let commandCount=0;
       const generated=[...Object.entries(chat.pythonFiles||{})].sort(([a],[b])=>Number(a)-Number(b)).flatMap(([,files])=>files);
       const runtime:ChatToolRuntime={
+        pythonEnvironments:registryRuntime.pythonEnvironments,
         isolatedFiles:isolated?.files,
         assets:()=>responseAssets([...Object.entries(original.attachments).filter(([i])=>Number(i)<index).flatMap(([,files])=>files),...attachments],currentResearch,execution),
         settings:()=>host.settings(),directory:toolDirectory,signal:runController.signal,mode:conversationMode,
@@ -523,6 +583,7 @@ export class ChatController {
         },
         result:result=>{const report=mergeResearchMedia(currentResearch,result,text,researchMode);if(report&&report!==currentResearch)publishResearch(report);host.updateChat(chatId,current=>({...current,sources:{...current.sources,[assistantIndex]:[...new Map([...(current.sources[assistantIndex]||[]),...result.sources].map(source=>[source.url,source])).values()].slice(0,60)}}));},
       };
+      await preparePythonTools(runtime);
       toolRuntime=runtime;
       if(resumed&&resumeIndex!==undefined&&original.research?.[resumeIndex])publishResearch(original.research[resumeIndex]);
       const modelParams:StreamParams={...params,responsePlan,contextSections,simpleTask:params.simpleTask||writing||!!currentResearch,...(currentResearch&&researchMode==='deep'?{maxOutputTokens:16384}:{}),messages:[{role:'system' as const,content:system},...compacted,{role:'user' as const,content:attachments.some(file=>file.dataUrl)?[{type:'text',text:text||'Проанализируй вложения.'},...attachments.flatMap(file=>file.dataUrl?[{type:'image_url' as const,image_url:{url:file.dataUrl}}]:[])]:text||'Проанализируй вложения.'}],
@@ -604,6 +665,10 @@ export class ChatController {
       }
     }
   }
+}
+
+function usesLocalData(route:Route):boolean {
+  return route.kind==='terminal'||route.kind==='tool'&&['read_file','list_files','local_search','create_file'].includes(route.tool);
 }
 
 function requestConsent(host:ChatControllerHost,info:Parameters<ChatControllerHost['requestExternalConsent']>[0]):Promise<boolean>{

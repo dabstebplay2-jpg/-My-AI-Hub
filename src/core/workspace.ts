@@ -9,7 +9,8 @@ import {normalizeMemories} from './memory';
 import {restoreResearch} from './research/restore';
 import {modeValue} from './research/types';
 import {restoreExecution,legacyExecution} from './execution';
-import {restoreDocument} from './documents';
+import {identifyAttachments,restoreDocument} from './documents';
+import {restoreImages,legacyImages,imageMarkdown} from './media';
 import {validPythonFiles} from './artifacts';
 
 export const ANSWER_STYLES: { id: AnswerStyle; name: string; prompt: string }[] = [
@@ -44,11 +45,20 @@ function indexed<T>(value: unknown, normalize: (item: unknown) => T | null): Rec
 function stringValue(value: unknown): string | null { return typeof value === 'string' ? value : null; }
 function attachment(value: unknown): Attachment[] {
   return Array.isArray(value) ? value.filter(record).flatMap(item => {if(typeof item.name!=='string')return [];const document=restoreDocument(item.document);return [{ name: item.name, type: text(item.type, 'text/plain'),
+    ...(typeof item.id==='string'&&!document?{id:item.id}:{}),
     ...(typeof item.text === 'string' ? { text: item.text } : {}),
     ...(document?{document}:{}),
     ...(typeof item.error==='string'?{error:item.error.slice(0,2000)}:item.document&&!document?{error:'Не удалось восстановить структуру вложения. Прикрепите файл заново.'}:{}),
     ...(typeof item.dataUrl === 'string' && /^data:image\/(?:png|jpeg|gif|webp);base64,/i.test(item.dataUrl) ? { dataUrl: item.dataUrl } : {}),
   }];}) : [];
+}
+function restoreAttachments(value:unknown):Record<number,Attachment[]> {
+  let offset=0;
+  return indexed(value,items=>{
+    const files=identifyAttachments(attachment(items),offset);
+    offset+=files.length;
+    return files;
+  });
 }
 
 // Old v20 localStorage data and new backups go through the same migration and validation.
@@ -83,11 +93,12 @@ export function parseWorkspace(value: unknown): AppState {
     chats[id] = { ...base, id, title: text(raw.title, 'Чат').slice(0, 160), messages,
       ...(typeof raw.legacySourceId==='string'&&raw.legacySourceId.length<=256?{legacySourceId:raw.legacySourceId}:{}),
       executions:indexed(raw.executions,restoreExecution),
+      media:indexed(raw.media,restoreImages),
       pythonFiles:indexed(raw.pythonFiles,validPythonFiles),
       dynamicValues:Object.fromEntries(Object.entries(map(raw.dynamicValues)).filter(([key])=>/^\d+:ui:\d+$/.test(key)).map(([key,val])=>[key,Object.fromEntries(Object.entries(map(val)).filter(([name,item])=>/^[a-zA-Z][\w-]{0,39}$/.test(name)&&!['__proto__','constructor','prototype'].includes(name)&&(typeof item==='boolean'||typeof item==='string'&&item.length<=2000||typeof item==='number'&&Number.isFinite(item))))])) as NonNullable<ChatSession['dynamicValues']>,
       artifactVersions:Object.fromEntries(Object.entries(map(raw.artifactVersions)).filter(([key])=>/^\d+:(?:text|code:\d+)$/.test(key)).map(([key,val])=>[key,Array.isArray(val)?val.filter(record).filter(item=>typeof item.content==='string'&&typeof item.timestamp==='number').slice(-20).map(item=>({content:item.content as string,timestamp:item.timestamp as number})):[]])),
       goal: text(raw.goal).slice(0, 4000), mode: raw.mode==='goal'||raw.mode==='plan'?raw.mode:'chat',researchMode:modeValue(raw.researchMode),research:indexed(raw.research,restoreResearch),
-      reasonings: indexed(raw.reasonings, stringValue), attachments: indexed(raw.attachments, attachment),
+      reasonings: indexed(raw.reasonings, stringValue), attachments: restoreAttachments(raw.attachments),
       fileContents: indexed(raw.fileContents, stringValue), sources: indexed(raw.sources, value => Array.isArray(value) ? value.filter(record).flatMap(item => {
         const source = { title: text(item.title), url: text(item.url), snippet: text(item.snippet),...(typeof item.publishedAt==='string'?{publishedAt:item.publishedAt.slice(0,100)}:{}) };
         return isSafeSource(source) ? [source] : [];
@@ -105,7 +116,26 @@ export function parseWorkspace(value: unknown): AppState {
         ? { parent: { chatId: raw.parent.chatId, messageIndex: Number(raw.parent.messageIndex) } } : {}),
       updatedAt: Number(raw.updatedAt) || Date.now() };
     const restored=chats[id];
-    const lastModel=Object.entries(restored.generationModels).sort(([a],[b])=>Number(b)-Number(a)).find(([,m])=>m.providerId||m.connectionId||m.provider!=='DabsteB')?.[1];
+    // A media job records the image/video model for display only. It must not
+    // replace the text model when the user reopens a conversation.
+    let lastModel:ChatSession['generationModels'][number]|undefined;
+    for(const [key,model] of Object.entries(restored.generationModels).sort(([a],[b])=>Number(a)-Number(b))){
+      const index=Number(key),steps=restored.steps[index],message=restored.messages[index];
+      const generated=steps?.length===2&&steps[0].kind==='action'&&steps[1].kind==='observation'
+        &&steps[1].text==='Медиа API вернул результат'&&message?.role==='assistant';
+      if(generated&&steps[0].text==='Генерация видео')continue;
+      if(generated&&steps[0].text==='Генерация изображения'){
+        if(!restored.media?.[index]&&typeof message.content==='string'){
+          const images=legacyImages(message.content);
+          if(images){
+            (restored.media??={})[index]=images;
+            message.content=imageMarkdown(images);
+          }
+        }
+        continue;
+      }
+      if(model.providerId||model.connectionId||model.provider!=='DabsteB')lastModel=model;
+    }
     const selection=migrateModelSelection(raw.modelSelection,lastModel,allProviders());
     if(selection.ref)restored.modelSelection=selection.ref;
     if(selection.issue)restored.modelSelectionIssue=selection.issue;
@@ -126,7 +156,7 @@ export function forkChat(original: ChatSession, messageIndex: number): ChatSessi
   branch.id = crypto.randomUUID(); branch.title = `${original.title.slice(0, 70)} · ветка`;
   delete branch.legacySourceId;
   branch.messages = branch.messages.slice(0, messageIndex + 1);
-  for (const key of ['reasonings', 'attachments', 'fileContents', 'sources', 'steps', 'searchModes', 'toolContexts', 'generationModels','research','executions','pythonFiles'] as const) {
+  for (const key of ['reasonings', 'attachments', 'fileContents', 'sources', 'steps', 'searchModes', 'toolContexts', 'generationModels','research','executions','pythonFiles','media'] as const) {
     branch[key] = Object.fromEntries(Object.entries(branch[key]||{}).filter(([index]) => Number(index) <= messageIndex)) as never;
   }
   branch.artifactEdits = Object.fromEntries(Object.entries(branch.artifactEdits).filter(([id]) => Number(id.split(':')[0]) <= messageIndex));
@@ -169,7 +199,10 @@ export function projectContext(project?: Project): string {
 }
 
 export function exportChat(chat: ChatSession): string {
-  return `# ${chat.title}\n\n` + chat.messages.map((message, index) => `## ${message.role === 'user' ? 'Вы' : message.role === 'assistant' ? 'DabsteB (DB AI)' : 'Система'}\n\n${messageText(message.content)}${chat.sources[index]?.length ? '\n\nИсточники:\n' + chat.sources[index].map(source => `- ${source.title}: ${source.url}`).join('\n') : ''}`).join('\n\n---\n\n');
+  const exportText=(message:ChatMessage,index:number)=>messageText(message.content).replace(
+    /\(asset:generated-(\d+)\)/g,(marker,id)=>chat.media?.[index]?.[Number(id)]?`(<${chat.media[index][Number(id)]}>)`:marker,
+  );
+  return `# ${chat.title}\n\n` + chat.messages.map((message, index) => `## ${message.role === 'user' ? 'Вы' : message.role === 'assistant' ? 'DabsteB (DB AI)' : 'Система'}\n\n${exportText(message,index)}${chat.sources[index]?.length ? '\n\nИсточники:\n' + chat.sources[index].map(source => `- ${source.title}: ${source.url}`).join('\n') : ''}`).join('\n\n---\n\n');
 }
 
 export function exportWorkspace(state: AppState): string {
@@ -208,7 +241,7 @@ function importLegacyChats(rows: unknown[], current: AppState): AppState {
   return { ...current, chats };
 }
 
-export function importWorkspace(json: string, current: AppState): AppState {
+export function importWorkspace(json: string, current: AppState, { includeMemories = true } = {}): AppState {
   const data = JSON.parse(json) as unknown;
   if (Array.isArray(data)) return importLegacyChats(data, current);
   if (record(data) && data.format === undefined && data.version === 1 && Array.isArray(data.records)) {
@@ -226,5 +259,12 @@ export function importWorkspace(json: string, current: AppState): AppState {
     chats[id] = { ...chat, id, projectId: chat.projectId ? projectIds.get(chat.projectId) || null : null,
       ...(chat.parent ? { parent: { ...chat.parent, chatId: chatIds.get(chat.parent.chatId) || chat.parent.chatId } } : {}) };
   }
-  return { ...current, projects, chats, memories:[...new Map([...(incoming.memories||[]).map(m=>({...m,sourceChat:chatIds.get(m.sourceChat)||''})),...(current.memories||[])].map(m=>[m.id,m])).values()].slice(-300) };
+  if (!includeMemories) return { ...current, projects, chats };
+  // Keep the most recent additions that fit without displacing existing facts
+  // or forgotten IDs, even when the backup contains the same IDs.
+  const existing = new Set(current.memories?.map(item => item.id));
+  const additions = new Map((incoming.memories || [])
+    .filter(memory => !existing.has(memory.id))
+    .map(memory => [memory.id, { ...memory, sourceChat: chatIds.get(memory.sourceChat) || '' }]));
+  return { ...current, projects, chats, memories: [...additions.values(), ...(current.memories || [])].slice(-300) };
 }

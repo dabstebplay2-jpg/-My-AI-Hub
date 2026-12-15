@@ -56,10 +56,12 @@ export default function CodingWorkbench(props: Props) {
   const agent = useRef<{ controller: AbortController; count: number; results: string; goal: string; context: string } | null>(null);
   const [output, setOutput] = useState(() => session.lastRun ? session.lastRun.stdout + session.lastRun.stderr : '');
   const [git, setGit] = useState<GitOverview | null>(null);
+  const [gitPath, setGitPath] = useState('');
+  const [loadingGit, setLoadingGit] = useState(false);
   const [checkpoints, setCheckpoints] = useState<CheckpointSummary[]>([]);
   const [restoreId, setRestoreId] = useState<string | null>(null);
   const [newTask, setNewTask] = useState('');
-  const [confirmClose, setConfirmClose] = useState(false);
+  const [pendingExit, setPendingExit] = useState<(() => void) | null>(null);
   const ai = useRef<AbortController | null>(null); const jobRef = useRef<string | null>(null);
   const mounted = useRef(true); const writeRef = useRef(false);
   const dirty = files.some(file => file.before === null || file.content !== file.before);
@@ -70,7 +72,19 @@ export default function CodingWorkbench(props: Props) {
     current.current = value; setSession(value); callbacks.current.onSessionChange(value);
   }
   function fail(error: unknown) { if (mounted.current) setError(errorMessage(error)); }
-  function close() { if (writeRef.current) return; if (unpreserved) setConfirmClose(true); else props.onClose(); }
+  function requestExit(action: () => void) {
+    if (writeRef.current) return;
+    if (unpreserved) setPendingExit(() => action);
+    else action();
+  }
+  function close() {
+    if (pendingExit) setPendingExit(null);
+    else requestExit(props.onClose);
+  }
+  function finishExit(save: boolean) {
+    setPendingExit(null);
+    if (!writeRef.current && (!save || stageDrafts())) pendingExit?.();
+  }
   const dialog = useDialog(close);
   useEffect(() => {
     mounted.current = true;
@@ -118,9 +132,42 @@ export default function CodingWorkbench(props: Props) {
   }
   function stageDrafts() {
     const pending = files.filter(file => file.before === null || file.content !== file.before).map(file => ({ path: file.path, before: file.before, after: file.content }));
-    if (!pending.length) { setError('В редакторе нет изменений.'); return; }
+    if (!pending.length) { setError('В редакторе нет изменений.'); return false; }
+    const encoder = new TextEncoder();
+    if (pending.some(edit => edit.after.includes('\0') || encoder.encode(edit.after).length > 512 * 1024)) {
+      setError('Черновик слишком большой или содержит двоичные данные. Сократите файл до 512 КиБ.');
+      return false;
+    }
     update(value => codingEvent({ ...value, pending }, 'proposal', `Подготовлены правки: ${pending.map(edit => edit.path).join(', ')}`));
     setAccepted(pending.map(edit => edit.path)); setTab('changes');
+    return true;
+  }
+  function discardChange(path: string, proposalText?: string) {
+    const file = files.find(item => item.path === path);
+    // Reject the proposal without dropping any subsequent edits to the same file.
+    const reset = file && (proposalText === undefined || file.content === proposalText);
+    const remove = reset && file.before === null;
+    if (remove) {
+      setFiles(value => value.filter(item => item.path !== path));
+      if (active === path) setActive(files.find(item => item.path !== path)?.path || '');
+    } else if (reset) {
+      setFiles(value => value.map(item => item.path === path ? { ...item, content: item.before ?? '' } : item));
+    }
+    update(value => ({
+      ...value,
+      pending: value.pending.filter(edit => edit.path !== path),
+      selectedPaths: remove ? value.selectedPaths.filter(item => item !== path) : value.selectedPaths,
+    }));
+    setAccepted(value => value.filter(item => item !== path));
+  }
+  async function refreshGit() {
+    if (!root || loadingGit) return;
+    setLoadingGit(true);
+    setError('');
+    setGit(null);
+    try { setGit(await native.codeGit(root, gitPath)); }
+    catch (error) { fail(error); }
+    finally { setLoadingGit(false); }
   }
   async function runAi(action: 'plan' | 'review' | 'edit') {
     if (ai.current || !session.goal.trim()) return;
@@ -162,8 +209,12 @@ export default function CodingWorkbench(props: Props) {
     try {
       await native.codeRestore(root, id);
       update(value => codingEvent({ ...value, pending: [], selectedPaths: [] }, 'restore', `Восстановлена контрольная точка ${id}`));
-      setFiles([]); setActive(''); setRestoreId(null); setCheckpoints(await native.codeCheckpoints(root)); setTree({ '': await native.codeList(root) });
-    } catch (error) { fail(error); } finally { writeRef.current = false; setWriting(false); }
+      setFiles([]); setAccepted([]); setActive(''); setRestoreId(null); setCheckpoints(await native.codeCheckpoints(root)); setTree({ '': await native.codeList(root) });
+    } catch (error) {
+      fail(error);
+      // The native side may have recorded a partially restored checkpoint.
+      void native.codeCheckpoints(root).then(setCheckpoints).catch(() => {});
+    } finally { writeRef.current = false; setWriting(false); }
   }
   function stopAgent() { agent.current?.controller.abort(); agent.current=null; setAgentActive(false); if (approval) { void native.codeApproveCommand(approval.id,false).catch(fail); setApproval(null); } if (jobRef.current) void native.codeCancel(jobRef.current).catch(fail); }
   async function changeAccess(mode: native.AccessMode) { try { await native.codeSetAccess(mode); setAccess(mode); setApproval(null); stopAgent(); setConfirmFull(false); update(value=>codingEvent(value,'terminal',`Уровень доступа изменён пользователем: ${mode}`)); } catch(error) { fail(error); } }
@@ -205,10 +256,9 @@ export default function CodingWorkbench(props: Props) {
     if(continueAgent) await agentStep(); else if(agent.current) { agent.current=null; setAgentActive(false); }
   }
   function toChat(prompt: string) {
-    if (dirty) { setError('Контекст включает текущие черновики редактора. Они не записаны на диск.'); }
     try {
       const context = codingContext(files, rules, session.selectedSkills);
-      props.onToChat(`${prompt}\n\nЗадача: ${session.goal}`, [{ name: 'Контекст кода.txt', type: 'text/plain', text: context }]);
+      requestExit(() => props.onToChat(`${prompt}\n\nЗадача: ${session.goal}`, [{ name: 'Контекст кода.txt', type: 'text/plain', text: context }]));
     } catch (error) { fail(error); }
   }
   function renderTree(path: string, depth = 0): React.ReactNode {
@@ -218,10 +268,10 @@ export default function CodingWorkbench(props: Props) {
   const selected = files.find(file => file.path === active);
   const applicable = applicableRules(rules, files.map(file => file.path), session.selectedSkills);
   return <div className="code-overlay"><div className="code-workbench" role="dialog" aria-modal="true" aria-label="dabsteb code" ref={dialog}>
-    <header className="code-header"><div><h2><FileCode2 size={21}/>dabsteb code</h2><small title={root || ''}>{root || props.name}</small></div><button className="icon-btn" disabled={writing} aria-label="Закрыть dabsteb code" onClick={close}><X size={20}/></button></header>
+    <header className="code-header" inert={!!pendingExit}><div><h2><FileCode2 size={21}/>dabsteb code</h2><small title={root || ''}>{root || props.name}</small></div><button className="icon-btn" disabled={writing} aria-label="Закрыть dabsteb code" onClick={close}><X size={20}/></button></header>
     {!root ? <div className="code-empty"><Folder size={40}/><h2>Откройте папку проекта</h2><p>Редактор, предложения правок, терминал и контрольные точки.</p><button className="btn-primary" onClick={() => void props.onChooseFolder().catch(fail)}>Открыть папку</button>{error && <p role="alert">{error}</p>}</div> : <>
-      <div className="code-goal"><label>Задача<textarea aria-label="Задача для кода" rows={2} maxLength={8000} value={session.goal} placeholder="Что нужно изменить или проверить?" disabled={!!busy || writing || agentActive || !!job} onChange={event => update({ goal: event.target.value })}/></label><div className="code-actions"><button className="btn-primary" disabled={!accessReady || !!job || agentActive || !!approval || needsKey || !session.goal.trim()} onClick={()=>{setTab('terminal');void startAgent();}}>Выполнить задачу моделью</button>{agentActive && <button className="secondary-btn" onClick={stopAgent}>Остановить агента</button>}<button className="secondary-btn" disabled={!!busy || writing || !session.goal.trim()} onClick={() => void runAi('plan')}>Составить план</button><button className="secondary-btn" disabled={!!busy || writing || !files.length || !session.goal.trim()} onClick={() => void runAi('review')}>Ревью кода</button><button className="btn-primary" disabled={!!busy || writing || !files.length || !session.goal.trim()} onClick={() => void runAi('edit')}>Предложить правки</button>{busy && <button className="secondary-btn" onClick={() => ai.current?.abort()}><Square size={13}/>Остановить модель</button>}</div><small>{busy ? 'Модель готовит ответ…' : `${files.length}/8 файлов в контексте · ${applicable.length} правил и skills`}{needsKey && <> · <button className="text-btn" onClick={props.onSettings}>Добавить API-ключ</button></>}</small><div className="composer-model-controls code-composer-controls" inert={!!busy||writing||agentActive||!!job}>{props.reasoningControl}{props.modelControl||<span>{model.model}</span>}</div></div>
-      <div className="code-body"><nav className="code-tabs" aria-label="Разделы кода">{tabs.map(([id, name]) => <button key={id} aria-current={tab === id ? 'page' : undefined} onClick={() => setTab(id)}>{name}{id === 'changes' && !!session.pending.length && <b>{session.pending.length}</b>}</button>)}</nav>
+      <div className="code-goal" inert={!!pendingExit}><label>Задача<textarea aria-label="Задача для кода" rows={2} maxLength={8000} value={session.goal} placeholder="Что нужно изменить или проверить?" disabled={!!busy || writing || agentActive || !!job} onChange={event => update({ goal: event.target.value })}/></label><div className="code-actions"><button className="btn-primary" disabled={!accessReady || !!job || agentActive || !!approval || needsKey || !session.goal.trim()} onClick={()=>{setTab('terminal');void startAgent();}}>Выполнить задачу моделью</button>{agentActive && <button className="secondary-btn" onClick={stopAgent}>Остановить агента</button>}<button className="secondary-btn" disabled={!!busy || writing || !session.goal.trim()} onClick={() => void runAi('plan')}>Составить план</button><button className="secondary-btn" disabled={!!busy || writing || !files.length || !session.goal.trim()} onClick={() => void runAi('review')}>Ревью кода</button><button className="btn-primary" disabled={!!busy || writing || !files.length || !session.goal.trim()} onClick={() => void runAi('edit')}>Предложить правки</button>{busy && <button className="secondary-btn" onClick={() => ai.current?.abort()}><Square size={13}/>Остановить модель</button>}</div><small>{busy ? 'Модель готовит ответ…' : `${files.length}/8 файлов в контексте · ${applicable.length} правил и skills`}{needsKey && <> · <button className="text-btn" onClick={() => requestExit(props.onSettings)}>Добавить API-ключ</button></>}</small><div className="composer-model-controls code-composer-controls" inert={!!busy||writing||agentActive||!!job}>{props.reasoningControl}{props.modelControl||<span>{model.model}</span>}</div></div>
+      <div className="code-body" inert={!!pendingExit}><nav className="code-tabs" aria-label="Разделы кода">{tabs.map(([id, name]) => <button key={id} aria-current={tab === id ? 'page' : undefined} onClick={() => setTab(id)}>{name}{id === 'changes' && !!session.pending.length && <b>{session.pending.length}</b>}</button>)}</nav>
       {error && <div className="inline-error code-error" role="alert">{error}<button className="icon-btn" aria-label="Закрыть ошибку" onClick={() => setError('')}><X size={14}/></button></div>}
       {tab === 'terminal' && <div className="code-permissions">
         <div className="code-actions"><label>Доступ <select aria-label="Уровень доступа" value={access} disabled={!accessReady || !!job || agentActive} onChange={event=>{ const mode=event.target.value as native.AccessMode; if(mode==='full')setConfirmFull(true); else void changeAccess(mode); }}><option value="always_ask">Запрашивать всегда</option><option value="auto">Решать за меня</option><option value="full">Полный доступ</option></select></label>
@@ -245,11 +295,8 @@ export default function CodingWorkbench(props: Props) {
         </aside><section className="code-editor-area"><div className="code-file-tabs">{files.map(file => <button key={file.path} className={active === file.path ? 'selected' : ''} onClick={() => setActive(file.path)}>{file.path}{(file.before === null || file.content !== file.before) && ' •'}</button>)}</div>{selected ? <><div className="code-editor-toolbar"><span>{selected.before === null ? 'Новый файл · создастся после применения' : 'Черновик · сохранение через просмотр правок'}</span><button className="text-btn" disabled={!!busy || writing} onClick={() => {
               if (selected.before === null || selected.content !== selected.before) { setError('Сначала отмените черновик кнопкой «Сбросить черновик».'); return; }
               setFiles(value => value.filter(file => file.path !== active)); update(value => ({ ...value, selectedPaths: value.selectedPaths.filter(path => path !== active) })); setActive(files.find(file => file.path !== active)?.path || '');
-            }}>Убрать из контекста</button><button className="text-btn" disabled={!!busy || writing} onClick={() => {
-              if (selected.before === null) { setFiles(value => value.filter(file => file.path !== active)); setActive(files.find(file => file.path !== active)?.path || ''); }
-              else setFiles(value => value.map(file => file.path === active ? { ...file, content: file.before || '' } : file));
-            }}>Сбросить черновик</button></div><textarea className="code-editor" spellCheck={false} aria-label={`Код ${selected.path}`} value={selected.content} disabled={!!busy || writing} onChange={event => setFiles(value => value.map(file => file.path === active ? { ...file, content: event.target.value } : file))}/></> : <div className="code-empty"><FileCode2 size={32}/><p>Выберите файл в дереве. Модель получает только выбранные файлы и применимые правила.</p></div>}<footer className="code-editor-footer"><button className="btn-primary" disabled={!dirty || !!busy || writing} onClick={stageDrafts}>Просмотреть правки</button><button className="secondary-btn" disabled={!files.length || !!busy || writing || !!job} onClick={() => toChat('Помоги разобраться с выбранным кодом.')}>Контекст в чат</button><span>{files.reduce((total, file) => total + file.content.length, 0).toLocaleString('ru-RU')} символов</span></footer></section></div>}
-        {tab === 'changes' && <section className="code-scroll"><div className="code-section-heading"><div><h3>Предложения правок</h3><p>Выберите файлы и примените. Перед записью создаётся контрольная точка; изменения на диске проверяются на конфликт.</p></div><button className="btn-primary" disabled={writing || !!busy || !!job || !session.pending.some(edit => accepted.includes(edit.path))} onClick={() => void apply()}><Check size={15}/>{writing ? 'Сохраняю…' : `Применить выбранные (${accepted.length})`}</button></div>{!session.pending.length && <p className="code-placeholder">Правок пока нет. Измените файл в редакторе или попросите модель предложить изменения.</p>}{session.pending.map(edit => <article className="code-change" key={edit.path}><header><label><input type="checkbox" disabled={writing} checked={accepted.includes(edit.path)} onChange={event => setAccepted(value => event.target.checked ? [...value, edit.path] : value.filter(path => path !== edit.path))}/>{edit.path}{edit.before === null && <small>новый файл</small>}</label><button className="text-btn" disabled={writing} onClick={() => { update(value => ({ ...value, pending: value.pending.filter(item => item.path !== edit.path) })); setAccepted(value => value.filter(path => path !== edit.path)); }}>Отклонить</button></header><CodeDiff edit={edit}/></article>)}</section>}
+            }}>Убрать из контекста</button><button className="text-btn" disabled={!!busy || writing} onClick={() => discardChange(selected.path)}>Сбросить черновик</button></div><textarea className="code-editor" spellCheck={false} aria-label={`Код ${selected.path}`} value={selected.content} disabled={!!busy || writing} onChange={event => setFiles(value => value.map(file => file.path === active ? { ...file, content: event.target.value } : file))}/></> : <div className="code-empty"><FileCode2 size={32}/><p>Выберите файл в дереве. Модель получает только выбранные файлы и применимые правила.</p></div>}<footer className="code-editor-footer"><button className="btn-primary" disabled={!dirty || !!busy || writing} onClick={stageDrafts}>Просмотреть правки</button><button className="secondary-btn" disabled={!files.length || !!busy || writing || !!job} onClick={() => toChat('Помоги разобраться с выбранным кодом.')}>Контекст в чат</button><span>{files.reduce((total, file) => total + file.content.length, 0).toLocaleString('ru-RU')} символов</span></footer></section></div>}
+        {tab === 'changes' && <section className="code-scroll"><div className="code-section-heading"><div><h3>Предложения правок</h3><p>Выберите файлы и примените. Перед записью создаётся контрольная точка; изменения на диске проверяются на конфликт.</p></div><button className="btn-primary" disabled={writing || !!busy || !!job || !session.pending.some(edit => accepted.includes(edit.path))} onClick={() => void apply()}><Check size={15}/>{writing ? 'Сохраняю…' : `Применить выбранные (${accepted.length})`}</button></div>{!session.pending.length && <p className="code-placeholder">Правок пока нет. Измените файл в редакторе или попросите модель предложить изменения.</p>}{session.pending.map(edit => <article className="code-change" key={edit.path}><header><label><input type="checkbox" disabled={writing} checked={accepted.includes(edit.path)} onChange={event => setAccepted(value => event.target.checked ? [...value, edit.path] : value.filter(path => path !== edit.path))}/>{edit.path}{edit.before === null && <small>новый файл</small>}</label><button className="text-btn" disabled={writing} onClick={() => discardChange(edit.path, edit.after)}>Отклонить</button></header><CodeDiff edit={edit}/></article>)}</section>}
         {tab === 'terminal' && <section className="code-scroll code-terminal">
           <h3>Сессия · dabsteb code</h3>
           <div className="code-session-feed" aria-label="Лента действий">{session.events.slice(-18).map(event=><details key={event.id} className={'event-'+event.kind}><summary>{event.kind==='terminal'?'⌘':event.kind==='apply'?'✎':'◇'} {event.text.split('\n')[0].slice(0,160)}</summary><pre>{event.text}</pre></details>)}</div>
@@ -264,17 +311,40 @@ export default function CodingWorkbench(props: Props) {
             <label>Лимит, сек <input className="code-timeout" type="number" min={1} max={120} value={timeout} disabled={!!job || !!approval} onChange={event => setTimeout(Math.max(1, Math.min(120, Number(event.target.value) || 60)))}/></label>
             <button className="btn-primary" disabled={!!job || !!approval || writing || !(shell==='python'?pythonCode:command).trim()} onClick={() => void runCommand()}><Play size={14}/>Запустить</button>
             {job && <button className="secondary-btn" onClick={() => void native.codeCancel(job).catch(fail)}><Square size={14}/>Остановить команду</button>}
-            <button className="secondary-btn" disabled={!!job || !output} onClick={() => props.onToChat('Разбери результат команды и предложи следующие шаги.\n\n' + lastTerminalInput.current, [{ name: 'Вывод терминала.txt', type: 'text/plain', text: output.slice(-30_000) }])}>Результат в чат</button>
+            <button className="secondary-btn" disabled={!!job || !output} onClick={() => requestExit(() => props.onToChat('Разбери результат команды и предложи следующие шаги.\n\n' + lastTerminalInput.current, [{ name: 'Вывод терминала.txt', type: 'text/plain', text: output.slice(-30_000) }]))}>Результат в чат</button>
           </div>
           <small>{job ? 'Выполняется…' : session.lastRun ? `${session.lastRun.status} · код ${session.lastRun.code ?? '—'} · ${session.lastRun.elapsedMs} мс${session.lastRun.truncated ? ' · вывод сокращён до 1 МиБ' : ''}` : 'Команды ещё не запускались.'}</small>
           <pre aria-live="polite" aria-label="Вывод терминала">{output || 'Вывод появится здесь.'}</pre>
         </section>}
         {tab === 'plan' && <section className="code-scroll"><h3>План работы</h3>{session.tasks.map(task => <label className="code-task" key={task.id}><input type="checkbox" checked={task.done} onChange={event => update(value => ({ ...value, tasks: value.tasks.map(item => item.id === task.id ? { ...item, done: event.target.checked } : item) }))}/><span className={task.done ? 'done' : ''}>{task.text}</span><button className="icon-btn" aria-label={`Удалить шаг ${task.text}`} onClick={() => update(value => ({ ...value, tasks: value.tasks.filter(item => item.id !== task.id) }))}><X size={13}/></button></label>)}<form className="code-add-task" onSubmit={event => { event.preventDefault(); if (newTask.trim() && session.tasks.length < 30) { update(value => ({ ...value, tasks: [...value.tasks, { id: crypto.randomUUID(), text: newTask.trim(), done: false }] })); setNewTask(''); } }}><input aria-label="Новый шаг" maxLength={600} value={newTask} onChange={event => setNewTask(event.target.value)} placeholder="Добавить шаг вручную"/><button className="secondary-btn" disabled={!newTask.trim() || session.tasks.length >= 30}>Добавить</button></form><h3>Команды для чата</h3><div className="code-presets">{CODING_COMMANDS.map(item => <button key={item.name} disabled={!!busy || !!job || writing} className="secondary-btn" onClick={() => toChat(item.prompt)} title={item.prompt}>{item.name}</button>)}</div><h3>Ревью</h3>{session.report ? <div className="markdown-body code-review"><ReactMarkdown remarkPlugins={[remarkGfm]}>{session.report}</ReactMarkdown></div> : <p className="code-placeholder">Выберите файлы и нажмите «Ревью кода». Отчёт модели появится здесь.</p>}</section>}
         {tab === 'rules' && <section className="code-scroll"><h3>Контекст проекта</h3><p>AGENTS.md и CLAUDE.md применяются с учётом папки файла. Cursor rules учитывают alwaysApply и globs. Skills и команды Markdown подключаются вручную как инструкции.</p>{!rules.length && <p className="code-placeholder">Правила не найдены. Добавьте AGENTS.md, CLAUDE.md, .cursor/rules/*.mdc или .agents/skills/&lt;имя&gt;/SKILL.md.</p>}{rules.map(rule => { const meta = ruleMetadata(rule); const enabled = applicable.some(item => item.path === rule.path); return <details className="code-rule" key={rule.path}><summary><span>{rule.kind !== 'instruction' && <input aria-label={`Подключить ${rule.path}`} type="checkbox" disabled={!!busy} checked={session.selectedSkills.includes(rule.path)} onClick={event => event.stopPropagation()} onChange={event => update(value => ({ ...value, selectedSkills: event.target.checked ? [...value.selectedSkills, rule.path] : value.selectedSkills.filter(path => path !== rule.path) }))}/>}<b>{rule.path}</b></span><small>{enabled ? 'В контексте' : 'Не подключено'} · {rule.kind}</small></summary>{meta.description && <p>{meta.description}</p>}<pre>{rule.content}</pre></details>; })}</section>}
-        {tab === 'git' && <section className="code-scroll"><div className="code-section-heading"><h3>Изменения Git</h3><button className="secondary-btn" disabled={writing} onClick={() => { setError(''); void native.codeGit(root).then(setGit).catch(fail); }}><RefreshCw size={14}/>Обновить Git</button></div><p>Состояние и diff текущей рабочей папки. Для просмотра нужен установленный Git и репозиторий.</p>{git && <><h4>Статус</h4><pre>{git.status || 'Чистая рабочая папка'}</pre><h4>Не добавлено в индекс</h4><pre>{git.unstaged || 'Нет изменений'}</pre><h4>В индексе</h4><pre>{git.staged || 'Нет изменений'}</pre></>}</section>}
-        {tab === 'journal' && <section className="code-scroll"><div className="code-section-heading"><h3>Контрольные точки</h3><button className="secondary-btn" onClick={() => void native.codeCheckpoints(root).then(setCheckpoints).catch(fail)}>Обновить</button></div>{!checkpoints.length && <p className="code-placeholder">Создаются перед применением правок и сохраняются в данных приложения.</p>}{checkpoints.map(checkpoint => <article className="code-checkpoint" key={checkpoint.id}><div><b>{checkpoint.label}</b><small>{new Date(checkpoint.createdAt).toLocaleString('ru-RU')} · {checkpoint.status} · {checkpoint.edits.length} файлов</small><code>{checkpoint.edits.map(edit => edit.path).join(', ')}</code></div>{checkpoint.status !== 'restored' && <button className="secondary-btn" disabled={writing || !!job || !!busy} onClick={() => setRestoreId(checkpoint.id)}>Восстановить</button>}{restoreId === checkpoint.id && <div className="code-restore-confirm"><p>Вернуть эти файлы к состоянию до правок? Более поздние изменения вызовут конфликт.</p><button className="secondary-btn" disabled={writing} onClick={() => void restore(checkpoint.id)}>Подтвердить откат</button><button className="text-btn" disabled={writing} onClick={() => setRestoreId(null)}>Отмена</button></div>}</article>)}<h3>Журнал действий</h3>{[...session.events].reverse().map(event => <div className="code-event" key={event.id}><small>{new Date(event.time).toLocaleTimeString('ru-RU')} · {event.kind}</small><p>{event.text}</p></div>)}</section>}
+        {tab === 'git' && <section className="code-scroll">
+          <h3>Изменения Git</h3>
+          <form className="code-add-task" onSubmit={event => { event.preventDefault(); void refreshGit(); }}>
+            <input aria-label="Путь для Git" list="code-git-paths" placeholder="Все файлы или путь от корня проекта" value={gitPath} disabled={loadingGit}
+              onChange={event => { setGitPath(event.target.value); setGit(null); }}/>
+            <datalist id="code-git-paths">{files.map(file => <option value={file.path} key={file.path}/>)}</datalist>
+            <button type="submit" className="secondary-btn" disabled={writing || loadingGit}><RefreshCw size={14}/>Обновить Git</button>
+          </form>
+          <p>Оставьте поле пустым для всей папки или укажите путь к одному файлу.</p>
+          {git && (['status', 'unstaged', 'staged'] as const).map(key => {
+            const output = git[key];
+            return <div key={key}>
+              <h4>{{ status: 'Статус', unstaged: 'Не добавлено в индекс', staged: 'В индексе' }[key]}</h4>
+              {output.truncated && <p role="alert">Вывод Git обрезан до 1 МиБ. {gitPath ? 'Для полного просмотра используйте Git в терминале.' : 'Укажите путь к отдельному файлу и обновите Git.'}</p>}
+              <pre>{output.text || (output.truncated ? '' : 'Нет изменений')}</pre>
+            </div>;
+          })}
+        </section>}
+        {tab === 'journal' && <section className="code-scroll"><div className="code-section-heading"><h3>Контрольные точки</h3><button className="secondary-btn" onClick={() => void native.codeCheckpoints(root).then(setCheckpoints).catch(fail)}>Обновить</button></div>{!checkpoints.length && <p className="code-placeholder">Создаются перед применением правок и сохраняются в данных приложения.</p>}{checkpoints.map(checkpoint => <article className="code-checkpoint" key={checkpoint.id}><div><b>{checkpoint.label}</b><small>{new Date(checkpoint.createdAt).toLocaleString('ru-RU')} · {checkpoint.status === 'partially_restored' ? 'Частичный откат' : checkpoint.status} · {checkpoint.edits.length} файлов</small><code>{checkpoint.edits.map(edit => edit.path).join(', ')}</code></div>{checkpoint.status !== 'restored' && <button className="secondary-btn" disabled={writing || !!job || !!busy} onClick={() => setRestoreId(checkpoint.id)}>Восстановить</button>}{restoreId === checkpoint.id && <div className="code-restore-confirm"><p>Вернуть эти файлы к состоянию до правок? Более поздние изменения вызовут конфликт.</p><button className="secondary-btn" disabled={writing} onClick={() => void restore(checkpoint.id)}>Подтвердить откат</button><button className="text-btn" disabled={writing} onClick={() => setRestoreId(null)}>Отмена</button></div>}</article>)}<h3>Журнал действий</h3>{[...session.events].reverse().map(event => <div className="code-event" key={event.id}><small>{new Date(event.time).toLocaleTimeString('ru-RU')} · {event.kind}</small><p>{event.text}</p></div>)}</section>}
       </div></div><footer className="code-status"><span>{files.length} файлов · {session.tasks.filter(task => task.done).length}/{session.tasks.length} шагов</span><span>Правки после просмотра · команды по кнопке</span></footer>
     </>}
-    {confirmClose && <div className="code-close-confirm"><h3>В редакторе есть черновики</h3><p>Подготовьте их для просмотра, чтобы сохранить в проекте.</p><button className="btn-primary" onClick={() => { stageDrafts(); setConfirmClose(false); }}>Сохранить как предложение</button><button className="secondary-btn" onClick={props.onClose}>Закрыть без черновиков</button><button className="text-btn" onClick={() => setConfirmClose(false)}>Продолжить работу</button></div>}
+    {pendingExit && <div className="code-close-confirm" role="alertdialog" aria-modal="true" aria-label="Несохранённые черновики">
+      <h3>В редакторе есть черновики</h3>
+      <p>Сохранить их для просмотра перед выходом из редактора?</p>
+      <button className="btn-primary" onClick={() => finishExit(true)}>Сохранить как предложение</button>
+      <button className="secondary-btn" onClick={() => finishExit(false)}>Закрыть без черновиков</button>
+      <button className="text-btn" autoFocus onClick={() => setPendingExit(null)}>Продолжить работу</button>
+    </div>}
   </div></div>;
 }

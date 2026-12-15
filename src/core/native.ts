@@ -1,4 +1,4 @@
-import { invoke, isTauri } from '@tauri-apps/api/core';
+import { isTauri } from '@tauri-apps/api/core';
 import { join, normalize, downloadDir } from '@tauri-apps/api/path';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { readFile, readTextFile, stat, writeTextFile, writeFile } from '@tauri-apps/plugin-fs';
@@ -16,25 +16,6 @@ export async function request(url: string | URL, options?: RequestInit): Promise
   // The plugin uses Rust reqwest; never retry a failed desktop request through WebView fetch/CORS.
   try{return await (isTauri() ? nativeFetch(String(url), { ...options, connectTimeout: 3000, ...(options?.redirect === 'error' ? { maxRedirections: 0 } : {}) }) : fetch(url, options));}
   catch(error){throw error instanceof Error?error:new Error(errorMessage(error));}
-}
-
-export async function requestBackgroundJson(url: string, body: string, timeoutMs: number, signal: AbortSignal): Promise<Response> {
-  if (!isTauri()) return request(url, {method: 'POST', body, signal, headers: {'Content-Type': 'application/json'}});
-  signal.throwIfAborted();
-  const id = crypto.randomUUID();
-  await invoke('background_http_reserve', {id});
-  const cancel = () => { void invoke('background_http_cancel', {id}).catch(() => {}); };
-  signal.addEventListener('abort', cancel, {once: true});
-  try {
-    signal.throwIfAborted();
-    const reply = await invoke<{status:number; body:string}>('background_http_send', {id, url, body, timeoutMs});
-    signal.throwIfAborted();
-    return new Response(reply.body || null, {status:reply.status});
-  } finally {
-    signal.removeEventListener('abort', cancel);
-    // A cancellation before send still needs to release the reservation.
-    await invoke('background_http_cancel', {id}).catch(() => {});
-  }
 }
 
 export function safeWebUrl(value: string): string | null {

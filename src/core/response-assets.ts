@@ -6,7 +6,7 @@ import {attachmentId} from './documents';
 import type {UIDocument,UINode} from './dynamic-ui';
 
 export interface ResponseAsset {
-  id:string;name:string;kind:'image'|'file'|'video';origin:'attachment'|'web'|'created'|'artifact';
+  id:string;name:string;kind:'image'|'file'|'video';origin:'attachment'|'web'|'created'|'artifact'|'generated';
   dataUrl?:string;text?:string;url?:string;sourceUrl?:string;path?:string;caption?:string;artifactId?:string;thumbnail?:string;
 }
 export function imageData(value:string):boolean {

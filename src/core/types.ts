@@ -56,6 +56,7 @@ export interface ChatSession {
   executions?:Record<number,import('./execution').ExecutionRun>;
   dynamicValues?:Record<string,Record<string,string|number|boolean>>;
   artifactVersions?:Record<string,{content:string;timestamp:number}[]>;
+  media?:Record<number,string[]>;
   pythonFiles?:Record<number,import('./coding').PythonFile[]>;
   researchMode?:ResearchMode;
   research?:Record<number,ResearchReport>;

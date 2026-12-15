@@ -1,99 +1,78 @@
-import {ExternalMaterialApproval} from './components/ExternalMaterialApproval';
-import {WindowTitleBar} from './components/WindowTitleBar';
-import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import {invoke} from '@tauri-apps/api/core';
-import {listen} from '@tauri-apps/api/event';
+import { ExternalMaterialApproval } from './components/ExternalMaterialApproval';
+import { WindowTitleBar } from './components/WindowTitleBar';
+import { lazy,Suspense,useEffect,useLayoutEffect,useMemo,useRef,useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { AnimatePresence,MotionConfig } from 'framer-motion';
-import { Archive, Code2, Database, Download, Folder, FolderPlus, GitBranch, Home, Lightbulb, Menu, MessageSquare, MoreHorizontal, Pin, Plus, Search, Settings, Sparkles, Trash2, X } from 'lucide-react';
-import {BrandMark,Daba} from './components/Brand';
-import {responseAssets,assetPrompt,localProvider} from './core/response-assets';
-import {responseToolContext} from './core/response-tool-context';
-import {applyAppearance} from './core/theme';
-import { PROVIDERS, getProvider, allProviders, configureProviders } from './config/providers';
-import { streamChat, type Attachment, type ChatMessage,type StreamParams } from './core/providers/openai-compatible';
-import {useModelCatalog} from './components/useModelCatalog';
-import {emptyModelFilters,requireModelConnection,modelKey,modelRef,modelRequest} from './core/model-catalog';
-import { executeTool, type ToolResult } from './core/tools';
-import { chooseDirectory, isTauri, saveTextFile } from './core/native';
-import { compactHistory, generateSearchQueries, messageText, shouldCompactHistory, withAttachments,routeRequest } from './core/router';
-import {chatSystemInstructions,relevantMemory,type ContextSection} from './core/request-context';
-import {resolveModelCapabilities,capabilityKey} from './core/model-capabilities';
-import {simpleFileTask,requestedWordRange} from './core/generation-policy';
-import {attachmentContext} from './core/documents';
-import {relevantExcerpts} from './core/research/excerpts';
-import { normalizeSearchMode, resolveRequest, type SearchMode } from './core/auto-route';
-import { DEFAULT_SETTINGS, errorMessage, type ActivityStep, type AppSettings, type ChatSession, type Project } from './core/types';
+import { Archive,Code2,Database,Download,Folder,FolderPlus,GitBranch,Home,Lightbulb,Menu,MessageSquare,MoreHorizontal,Pin,Plus,Search,Settings,Sparkles,Trash2,X } from 'lucide-react';
+import { BrandMark,Daba } from './components/Brand';
+import { responseAssets,localProvider } from './core/response-assets';
+import { applyAppearance } from './core/theme';
+import { getProvider,configureProviders } from './config/providers';
+import { type Attachment } from './core/providers/openai-compatible';
+import { useModelCatalog } from './components/useModelCatalog';
+import { emptyModelFilters,modelKey,modelRef } from './core/model-catalog';
+import { chooseDirectory,isTauri,saveTextFile } from './core/native';
+import { messageText,routeRequest } from './core/router';
+import { type SearchMode } from './core/auto-route';
+import { DEFAULT_SETTINGS,errorMessage,type ActivityStep,type AppSettings,type ChatSession,type Project } from './core/types';
 import { MessageBubble } from './components/MessageBubble';
-import { ChatComposer, type ComposerDraft } from './components/ChatComposer';
+import { ChatComposer,type ComposerDraft } from './components/ChatComposer';
 import { ArtifactPanel } from './components/ArtifactPanel';
 import { SettingsModal } from './components/SettingsModal';
 import { SkillsPanel } from './components/SkillsPanel';
 import { ModelSelector } from './components/ModelSelector';
-import { exportChat, forkChat, newChat, newProject, projectContext } from './core/workspace';
-import { flushWorkspace, legacyWorkspace, readWorkspace, writeWorkspace } from './core/storage';
-import {restoreCredentials,saveSettings,settingsSecrets} from './core/settings-vault';
-import {ContextMonitor} from './components/ContextMonitor';
+import { EMPTY_STATE,exportChat,forkChat,newChat,newProject } from './core/workspace';
+import { flushWorkspace,legacyWorkspace,readWorkspace,writeWorkspace } from './core/storage';
+import { readSettings,restoreCredentials,saveSettings,settingsSecrets,type CredentialState } from './core/settings-vault';
+import { ContextMonitor } from './components/ContextMonitor';
 import { chatArtifacts } from './core/artifacts';
 import { ProjectModal } from './components/ProjectModal';
 import { HistoryModal } from './components/HistoryModal';
 import { useDialog } from './components/useDialog';
 import { DataModal } from './components/DataModal';
-import { ReasoningSelector, useReasoning } from './components/ReasoningSelector';
-import { reasoningBody, reasoningKey } from './core/reasoning';
-import {MemoryPanel} from './components/MemoryPanel';
-import {MediaStudio} from './components/MediaStudio';
-import {learnMemories,recallChats,wantsRecall,suggestMemories} from './core/memory';
-import {runHttpTool} from './core/custom-tools';
-import type {CodingSession} from './core/coding';
-import type {MediaResult} from './core/media';
-import {prepareChatEnvironment,runChatTerminalTask} from './core/chat-terminal';
-import {ChatTerminalAccess} from './components/ChatTerminalAccess';
-import {streamToolAgent,AgentLimitError,agentRoundLimit} from './core/tool-agent';
-import {chatToolDefinitions,chatCapabilityDiagnostics,executeChatTool,selectCapabilityGroups,type ChatToolRuntime} from './core/chat-tools';
-import {executeApprovedCommand,executeApprovedFile} from './core/approved-command';
-import {planNativeFile} from './core/native-file-plan';
-import {ChatController, DIRECT_SEARCH} from './core/chat-controller';
-import {newExecution,upsertExecution,redactExecutionEvent,redactDiagnostic,terminalStatus,legacyExecution,canContinueExecution,unverifiedOperationMessage,type ExecutionEvent,type ExecutionStatus} from './core/execution';
-import {webForbidden,webPolicy} from './core/web-intent';
-import {InlineWork,WorkPanel} from './components/WorkPanel';
-import {dynamicUIPrompt,interactiveAnswerIntent} from './core/dynamic-ui';
-import {createResearchRunner,mergeResearchMedia} from './core/research/session';
-import {auditCitations} from './core/research/runtime';
-import {analyzeIntent,publicSearchText} from './core/intent';
-import {responsePolicy,composeResponseSystem} from './core/response-policy';
-import {newAnswerProgress,researchProgress} from './core/answer-progress';
-import {temporalPrompt} from './core/time-context';
-import {indexEvidence} from './core/research/evidence';
-import type {ResearchMode,ResearchReport} from './core/research/types';
-import type {CommandTicket} from './core/coding-native';
+import { ReasoningSelector,useReasoning } from './components/ReasoningSelector';
+import { reasoningBody,reasoningKey } from './core/reasoning';
+import { MemoryPanel } from './components/MemoryPanel';
+import { MediaStudio } from './components/MediaStudio';
+import type { CodingSession } from './core/coding';
+import { generatedAssets,imageMarkdown,type MediaResult,type MediaTarget } from './core/media';
+import { ChatTerminalAccess } from './components/ChatTerminalAccess';
+import { ChatController,DIRECT_SEARCH } from './core/chat-controller';
+import { redactDiagnostic,terminalStatus,legacyExecution,canContinueExecution } from './core/execution';
+import { InlineWork,WorkPanel } from './components/WorkPanel';
+import { analyzeIntent } from './core/intent';
+import type { ResearchMode } from './core/research/types';
+import type { CommandTicket } from './core/coding-native';
 const CodingWorkbench = lazy(() => import('./components/CodingWorkbench'));
 
 const SETTINGS_KEY = 'ai-hub-settings-v20';
 
 function loadSettings(): AppSettings {
   try {
-    const value = JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}') as Partial<AppSettings>;
+    const value = readSettings(SETTINGS_KEY);
     configureProviders(value.customProviders);
     return { ...DEFAULT_SETTINGS, ...value,modelCatalogVersion:1, apiKeys: { ...DEFAULT_SETTINGS.apiKeys, ...value.apiKeys },
       enabledTools: { ...DEFAULT_SETTINGS.enabledTools, ...value.enabledTools } };
   } catch { return DEFAULT_SETTINGS; }
 }
 
-function truncateRecord<T,>(record: Record<number, T>, before: number): Record<number, T> {
-  return Object.fromEntries(Object.entries(record).filter(([index]) => Number(index) < before));
-}
-
 export default function App() {
-  const [state, setState] = useState(()=>{loadSettings();return legacyWorkspace();});
+  const [state, setState] = useState(EMPTY_STATE);
   const [hydrated, setHydrated] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const [confirmReset, setConfirmReset] = useState(false);
   const [exiting, setExiting] = useState(false);
   const [exitSnapshotId, setExitSnapshotId] = useState<number>();
   const exitRequest = useRef<number|undefined>(undefined);
-  const exitSnapshot = useRef<{id:number; resolve:(snapshot:typeof state)=>void}|undefined>(undefined);
+  const exitSnapshot = useRef<{id:number; resolve:(snapshot:typeof state | null)=>void}|undefined>(undefined);
   const pendingConsent = useRef(new Set<()=>void>());
   const [settings, setSettings] = useState<AppSettings>(loadSettings);
-  const [credentialBaseline,setCredentialBaseline]=useState<AppSettings>();
-  const credentialLoad=useRef<Promise<AppSettings>|null>(null);
+  const [credentialBaseline, setCredentialBaseline] = useState<CredentialState>();
+  const credentialLoad = useRef<Promise<CredentialState> | null>(null);
+  const [credentialAttempt, setCredentialAttempt] = useState(0);
+  const [readingKeys, setReadingKeys] = useState(true);
   const [running, setRunning] = useState<{ chatId: string; index: number } | null>(null);
   const [isThinking, setIsThinking] = useState(false);
   const [isViewingImage, setIsViewingImage] = useState(false);
@@ -108,6 +87,7 @@ export default function App() {
   const [showSkills, setShowSkills] = useState(false);
   const [showHistory, setShowHistory] = useState<'chats' | 'archive' | null>(null);
   const [showMemory,setShowMemory]=useState(false);
+  const [unplacedMedia,setUnplacedMedia]=useState<MediaResult[]>([]);
   const [mediaKind,setMediaKind]=useState<'image'|'video'|null>(null);
   const [conversationMode,setConversationMode]=useState<'chat'|'goal'|'plan'>('chat');
   const [researchMode,setResearchMode]=useState<ResearchMode>('smart');
@@ -145,6 +125,10 @@ export default function App() {
   const activeProject = state.activeProjectId ? state.projects[state.activeProjectId] : undefined;
   const effectiveDirectory = activeProject ? activeProject.directory : directory;
   const selectedProvider = getProvider(state.providerId);
+  const hasDraft=useRef(false);
+  // A grant belongs to one destination and one immutable snapshot of the materials.
+  const consentScope=useMemo(()=>({}),[selectedProvider.id,selectedProvider.endpoint,state.model,
+    state.chats,activeProject,state.memories,effectiveDirectory,settings.memoryEnabled]);
   const activeContext=Object.values(activeChat?.executions||{}).reverse().find(run=>run.context&&run.task?.provider===selectedProvider.id&&run.task.model===state.model);
   const reasoningState = useReasoning(selectedProvider, state.model, settings.apiKeys[selectedProvider.id] || '', settings.reasoningPreferences?.[reasoningKey(selectedProvider.id, state.model)],settings.modelOverrides?.[modelKey(state.providerId,state.model)]?.reasoning);
   const stateRef=useRef(state);stateRef.current=state;
@@ -166,7 +150,7 @@ export default function App() {
     onViewingImage:value=>setIsViewingImage(value),
     onEditing:edit=>setEditing(edit),
     onTerminalOutput:output=>setTerminalOutput(output),
-    onArtifact:(chatId,index,id)=>{setPreferredArtifact(id||`${index}:code:1`);setShowArtifact(true);setShowWork(false);},
+    onArtifact:(chatId,index,id)=>{if(stateRef.current.activeChatId!==chatId)return;setPreferredArtifact(id||`${index}:code:1`);setShowArtifact(true);setShowWork(false);},
     onRequestSettings:()=>setShowSettings(true),
     requestExternalConsent:info=>new Promise<boolean>(resolve=>{
       if(exitRequest.current!==undefined||info.signal.aborted){resolve(false);return;}
@@ -177,7 +161,6 @@ export default function App() {
         pendingConsent.current.delete(cancel);
         info.signal.removeEventListener('abort',cancel);
         setExternalApproval(null);
-        if(!allowed&&info.editing)setEditing(info.editing);
         resolve(allowed&&exitRequest.current===undefined);
       };
       const cancel=()=>finish(false);
@@ -219,11 +202,13 @@ export default function App() {
 
   useEffect(() => {
     let cancelled = false;
-    void readWorkspace().then(saved => { if (!cancelled && saved) setState(saved); })
-      .catch(error => { if (!cancelled) setStorageError(errorMessage(error)); })
-      .finally(() => { if (!cancelled) setHydrated(true); });
+    void readWorkspace().then(saved => {
+      if (cancelled) return;
+      setState(saved ?? legacyWorkspace());
+      setHydrated(true);
+    }).catch(error => { if (!cancelled) setLoadError(errorMessage(error)); });
     return () => { cancelled = true; };
-  }, []);
+  }, [loadAttempt]);
 
   useEffect(() => {
     if (!hydrated) return;
@@ -239,12 +224,12 @@ export default function App() {
     const snapshot = exitSnapshot.current;
     if (snapshot && snapshot.id === exitSnapshotId) {
       exitSnapshot.current = undefined;
-      snapshot.resolve(state);
+      snapshot.resolve(hydrated ? state : null);
     }
-  }, [state, exitSnapshotId]);
+  }, [state, exitSnapshotId, hydrated]);
 
   useEffect(() => {
-    if (!hydrated || !isTauri()) return;
+    if (!isTauri()) return;
     let disposed = false;
     const beginExit = async (id:number) => {
       if (disposed || exitRequest.current === id) return;
@@ -262,12 +247,12 @@ export default function App() {
         await invoke('runtime_drain', {id});
         if (exitRequest.current !== id) return;
         // A state commit at the ordinary priority observes the task's final React updates.
-        const snapshot = await new Promise<typeof state>(resolve => {
+        const snapshot = await new Promise<typeof state | null>(resolve => {
           exitSnapshot.current = {id, resolve};
           setExitSnapshotId(id);
         });
         if (exitRequest.current !== id) return;
-        await flushWorkspace(snapshot);
+        if (snapshot) await flushWorkspace(snapshot);
       } catch (failure) {
         error = errorMessage(failure);
       }
@@ -289,19 +274,20 @@ export default function App() {
       disposed = true;
       for (const listener of listeners) void listener.then(unlisten => unlisten()).catch(() => {});
     };
-  }, [chatController, hydrated]);
+  }, [chatController]);
 
   useEffect(() => {
-    let active=true;
-    credentialLoad.current??=restoreCredentials(settingsRef.current);
-    void credentialLoad.current.then(restored=>{
-      if(active){
-        setSettings(current=>({...current,apiKeys:restored.apiKeys,customTools:restored.customTools,customSearch:restored.customSearch,customLocalSearch:restored.customLocalSearch}));
-        setCredentialBaseline(restored);
-      }
-    }).catch(error=>{if(active)setStorageError(`Не удалось прочитать системное хранилище ключей. ${errorMessage(error)}`);});
-    return ()=>{active=false;};
-  },[]);
+    let active = true;
+    credentialLoad.current ??= restoreCredentials(settingsRef.current);
+    void credentialLoad.current.then(restored => {
+      if (!active) return;
+      setSettings(restored.merge);
+      setCredentialBaseline(restored);
+    }).catch(error => {
+      if (active) setStorageError(`Не удалось прочитать системное хранилище ключей. ${errorMessage(error)}`);
+    }).finally(() => { if (active) setReadingKeys(false); });
+    return () => { active = false; };
+  }, [credentialAttempt]);
 
   useEffect(()=>{
     if(credentialBaseline)void saveSettings(SETTINGS_KEY,settings,credentialBaseline).catch(error=>setStorageError(`Не удалось сохранить настройки подключения. ${errorMessage(error)}`));
@@ -321,7 +307,7 @@ export default function App() {
   useEffect(() => {
     if (autoScroll.current && viewportRef.current) viewportRef.current.scrollTop = viewportRef.current.scrollHeight;
   }, [activeChat?.messages, activeChat?.executions, activeChat?.reasonings, activeChat?.steps,commandApproval]);
-  useEffect(() => { const el=viewportRef.current;const saved=state.activeChatId?scrollPositions.current.get(state.activeChatId):undefined;autoScroll.current=saved===undefined;if(el)el.scrollTop=saved??el.scrollHeight;setWorkIndex(null);setEditing(null); setError(null); setPreferredArtifact(null); setConversationMode(activeChat?.mode||'chat'); }, [state.activeChatId]);
+  useEffect(() => { const el=viewportRef.current;const saved=state.activeChatId?scrollPositions.current.get(state.activeChatId):undefined;autoScroll.current=saved===undefined;if(el)el.scrollTop=saved??el.scrollHeight;setWorkIndex(null);setEditing(null); setError(null); setPreferredArtifact(null); setConversationMode(activeChat?.mode||'chat'); }, [state.activeChatId,state.activeProjectId]);
   useEffect(() => () => chatController.cancel(), []);
   useEffect(()=>{if(settings.terminalEnabled===false&&chatController.isTerminalActive())chatController.cancel();},[settings.terminalEnabled]);
   useEffect(() => {
@@ -368,13 +354,31 @@ export default function App() {
     setConversationMode(mode);
     if(activeChat)updateChat(activeChat.id,chat=>({...chat,mode,...(mode==='chat'?{goal:undefined}:{})}));
   }
-  function saveMediaResult(result:MediaResult){
+  const mediaTarget:MediaTarget={chatId:state.activeChatId,projectId:state.activeProjectId};
+  function saveMediaResult(result:MediaResult, target?:MediaTarget){
+    const current=stateRef.current;
+    if (!target || (target.chatId && current.chats[target.chatId]?.projectId!==target.projectId)
+        || (target.projectId && !current.projects[target.projectId])) {
+      setUnplacedMedia(queue=>[...queue,result]);
+      return false;
+    }
+    const empty=target.chatId ? null : newChat(target.projectId);
     setState(previous=>{
-      const chat=previous.activeChatId&&previous.chats[previous.activeChatId]||newChat(previous.activeProjectId);
+      const chat=target.chatId ? previous.chats[target.chatId] : empty;
+      if (!chat || chat.projectId!==target.projectId || (target.projectId && !previous.projects[target.projectId])) return previous;
       const index=chat.messages.length+1;
-      const content=result.urls.map((url,i)=>result.kind==='image'?`![Изображение ${i+1}](${url})`:`[Открыть видео ${i+1}](${url})`).join('\n\n');
-      return {...previous,activeChatId:chat.id,chats:{...previous.chats,[chat.id]:{...chat,title:chat.messages.length?chat.title:result.prompt.slice(0,48),messages:[...chat.messages,{role:'user',content:result.prompt},{role:'assistant',content}],steps:{...chat.steps,[index]:[{kind:'action',text:result.kind==='image'?'Генерация изображения':'Генерация видео'},{kind:'observation',text:'Медиа API вернул результат'}]},generationModels:{...chat.generationModels,[index]:{provider:result.provider,model:result.model}},updatedAt:Date.now()}}};
+      const image=result.kind==='image';
+      const content=image ? imageMarkdown(result.urls) : result.urls.map((url,i)=>`[Открыть видео ${i+1}](<${url}>)`).join('\n\n');
+      const select=empty && !previous.activeChatId && previous.activeProjectId===target.projectId;
+      return {...previous,activeChatId:select?chat.id:previous.activeChatId,chats:{...previous.chats,[chat.id]:{
+        ...chat,title:chat.messages.length?chat.title:result.prompt.slice(0,48),
+        messages:[...chat.messages,{role:'user',content:result.prompt},{role:'assistant',content}],
+        ...(image?{media:{...chat.media,[index]:result.urls}}:{}),
+        steps:{...chat.steps,[index]:[{kind:'action',text:image?'Генерация изображения':'Генерация видео'},{kind:'observation',text:'Медиа API вернул результат'}]},
+        generationModels:{...chat.generationModels,[index]:{provider:result.provider,model:result.model}},updatedAt:Date.now(),
+      }}};
     });
+    return true;
   }
 
   async function selectDirectory() {
@@ -408,7 +412,7 @@ export default function App() {
       const chats={...previous.chats};if(created)chats[created.id]=created;const id=codeThread.current;
       if(id&&chats[id]&&meaningful.length){
         const chat=chats[id],latest=meaningful.at(-1)!,now=Date.now();
-        const steps=[...(chat.steps[1]||[]),...meaningful.map(event=>({kind:event.kind==='error'||(event.kind==='terminal'&&!event.text.startsWith('Запуск ('))?'observation' as const:'action' as const,text:event.text}))];
+        const steps:ActivityStep[]=[...(chat.steps[1]||[]),...meaningful.map(event=>({kind:event.kind==='error'||(event.kind==='terminal'&&!event.text.startsWith('Запуск ('))?'observation' as const:'action' as const,text:String(redactDiagnostic(event.text,settingsSecrets(settings)))}))];
         const run=legacyExecution(steps,chat.id,1,now)!;
         const executing=latest.kind==='terminal'&&latest.text.startsWith('Запуск (');
         run.status=executing?'running':latest.kind==='error'?'error':latest.kind==='terminal'&&coding.lastRun?(coding.lastRun.status==='cancelled'?'stopped':coding.lastRun.status==='timeout'?'limited':coding.lastRun.code===0?'completed':'error'):'completed';
@@ -422,9 +426,14 @@ export default function App() {
   }
   useEffect(()=>{if(showCoding){codeThread.current=null;codeSeen.current=new Set(activeProject?.coding?.events.map(event=>event.id)||[]);}},[showCoding,activeProject?.id,effectiveDirectory]);
   function handleSend(text: string, attachments: Attachment[], search: boolean | SearchMode, editIndex?: number, regenerate = false,refreshResearch=false,resumeIndex?:number,externalConsent=false) {
-    if(exitRequest.current!==undefined)return;
+    if(exitRequest.current!==undefined)return false;
+    if(regenerate&&hasDraft.current){
+      setError('Сначала отправьте или уберите черновик. Повтор ответа откроет новую ветку.');
+      return false;
+    }
     autoScroll.current = true;
-    chatController.run({ text, attachments, search, editIndex, regenerate, refreshResearch, resumeIndex, externalConsent, mode: conversationMode, researchMode, chatId: state.activeChatId ?? undefined, source: 'ui' });
+    const admission=chatController.run({ text, attachments, search, editIndex, regenerate, refreshResearch, resumeIndex, externalConsent, mode: conversationMode, researchMode, chatId: state.activeChatId ?? undefined, source: 'ui' });
+    return admission.status==='ACCEPTED' ? admission.submitted : false;
   }
 
   function regenerate(index: number) {
@@ -468,7 +477,28 @@ export default function App() {
     </section>;
   }
 
-  if (!hydrated) return <><WindowTitleBar native={isTauri()}/><div className="startup-screen"><Daba/><p>Открываю DabsteB…</p></div></>;
+  if (!hydrated) return <><WindowTitleBar native={isTauri()}/><div className="startup-screen" inert={exiting}>
+    <Daba/>
+    {loadError === null ? <p>Открываю DabsteB…</p> : <>
+      <h2>История не загружена</h2>
+      <p role="alert">{loadError}</p>
+      <p>Автосохранение отключено. При выходе история останется без изменений.</p>
+      <button className="btn-primary" onClick={() => {
+        setLoadError(null);
+        setConfirmReset(false);
+        setLoadAttempt(previous => previous + 1);
+      }}>Повторить загрузку</button>
+      {confirmReset ? <>
+        <p>Новая история заменит текущие чаты и проекты. Сохраните копию исходных данных перед продолжением.</p>
+        <button className="danger-text" onClick={() => {
+          setState({ ...EMPTY_STATE, chats: {}, projects: {} });
+          setHydrated(true);
+        }}>Заменить историю пустой</button>
+        <button className="secondary-btn" onClick={() => setConfirmReset(false)}>Отмена</button>
+      </> : <button className="text-btn" onClick={() => setConfirmReset(true)}>Создать новую историю</button>}
+      {storageError && <p role="alert">{storageError}</p>}
+    </>}
+  </div></>;
   return <MotionConfig reducedMotion={settings.reduceMotion?'always':'user'}><div inert={exiting} className={`app-layout ${isTauri()?'desktop-window':''} ${sidebarCollapsed ? 'sidebar-collapsed' : ''} ${sidebarOpen ? 'sidebar-open' : ''}`}>
     <WindowTitleBar native={isTauri()}/>
     {sidebarOpen && <div className="sidebar-backdrop" aria-hidden="true" onClick={() => setSidebarOpen(false)}/>}
@@ -517,6 +547,11 @@ export default function App() {
       <div className="chat-context-bar"><span>{activeProject ? <><Folder size={13}/>{activeProject.name} · {activeProject.documents.length} документов</> : 'Личный чат'}</span>
         {activeChat && <button className="icon-btn" title="Экспортировать чат в Markdown" aria-label="Экспортировать чат" onClick={() => { void saveTextFile(exportChat(activeChat), 'chat.md').catch(error => setError(errorMessage(error))); }}><Download size={15}/></button>}
       </div>
+      {unplacedMedia.length>0&&<div className="chat-banner" role="status">
+        Исходный чат генерации недоступен. Выберите чат для готового результата.
+        <button className="secondary-btn" onClick={()=>{if(saveMediaResult(unplacedMedia[0],mediaTarget))setUnplacedMedia(queue=>queue.slice(1));}}>Добавить в текущий чат</button>
+        <button className="text-btn" onClick={()=>setUnplacedMedia(queue=>queue.slice(1))}>Пропустить</button>
+      </div>}
       {activeChat?.archived && <div className="chat-banner">Чат в архиве<button className="secondary-btn" onClick={() => archiveChat(activeChat.id)}>Восстановить</button></div>}
       {activeChat?.parent && state.chats[activeChat.parent.chatId] && <div className="chat-banner"><GitBranch size={14}/>Ветка диалога<button className="text-btn" onClick={() => openChat(activeChat.parent!.chatId)}>{state.chats[activeChat.parent.chatId].title}</button></div>}
       <div className="chat-viewport" ref={viewportRef} onScroll={event => { const el = event.currentTarget;if(state.activeChatId)scrollPositions.current.set(state.activeChatId,el.scrollTop); autoScroll.current = el.scrollHeight - el.scrollTop - el.clientHeight < 100; }}>
@@ -525,7 +560,7 @@ export default function App() {
           : activeChat.messages.map((message, index) => message.role !== 'system' && message.role !== 'tool' && <MessageBubble key={`${activeChat.id}-${index}`}
             providedData={()=>[...activeChat.messages.slice(0,index).filter(m=>m.role==='user').map(m=>messageText(m.content)),...Object.entries(activeChat.attachments).filter(([i])=>Number(i)<=index).flatMap(([,files])=>files.map(f=>f.text||''))]}
             answerProgress={activeChat.executions?.[index]?.progress}
-            assets={responseAssets(Object.entries(activeChat.attachments).filter(([i])=>Number(i)<=index).flatMap(([,files])=>files),activeChat.research?.[index],activeChat.executions?.[index])}
+            assets={[...generatedAssets(activeChat.media?.[index]),...responseAssets(Object.entries(activeChat.attachments).filter(([i])=>Number(i)<=index).flatMap(([,files])=>files),activeChat.research?.[index],activeChat.executions?.[index])]}
             messageIndex={index} dynamicEnabled={settings.dynamicUIEnabled!==false} dynamicValues={activeChat.dynamicValues} onDynamicChange={(id,values)=>updateChat(activeChat.id,current=>({...current,dynamicValues:{...current.dynamicValues,[id]:values}}))}
             workStatus={activeChat.executions?.[index]&&(activeChat.executions[index].events.some(event=>['tool','search','command'].includes(event.type))||['error','limited','stopped','awaiting_approval','partial'].includes(activeChat.executions[index].status)||!terminalStatus(activeChat.executions[index].status)&&activeChat.executions[index].task?.intent?.needsTools)?<InlineWork run={activeChat.executions[index]} autoExpand={false} secrets={settingsSecrets(settings)} approval={approvalFor(index)} liveOutput={terminalOutput?.chatId===activeChat.id&&terminalOutput.index===index?terminalOutput.text:undefined} onStop={running?.chatId===activeChat.id&&running.index===index?()=>chatController.cancel():undefined} onContinue={!running?()=>continueExecution(index):undefined} onInspect={()=>{setWorkIndex(index);setShowWork(true);setShowArtifact(false);}}/>:undefined}
             onNavigateChat={id=>{if(state.chats[id])openChat(id);}} role={message.role} content={messageText(message.content)} reasoning={activeChat.reasonings[index]} steps={activeChat.steps[index]}
@@ -539,16 +574,25 @@ export default function App() {
             modelLabel={[activeChat.generationModels[index]?.model, activeChat.generationModels[index]?.reasoning].filter(Boolean).join(' · ')}
             onEdit={!running && message.role === 'user' ? () => setEditing({ index, text: messageText(message.content), attachments: activeChat.attachments[index] || [], search: activeChat.searchModes[index] || false }) : undefined}/>) }
       </div>
+      {!!credentialBaseline?.failed.size && <div className="app-notice" role="alert">
+        Не удалось прочитать часть ключей ({credentialBaseline.failed.size}). Изменения этих ключей не сохранятся до успешного чтения.
+        <button className="secondary-btn" disabled={readingKeys} onClick={() => {
+          setReadingKeys(true);
+          credentialLoad.current = restoreCredentials(settings, credentialBaseline);
+          setCredentialAttempt(n => n + 1);
+        }}>Повторить чтение ключей</button>
+      </div>}
       {(error || storageError) && <div className="app-notice" role="alert">{error || storageError}<button className="icon-btn" aria-label="Закрыть уведомление" onClick={() => { setError(null); setStorageError(null); }}><X size={16}/></button></div>}
       {conversationMode!=='chat'&&<div className="mode-banner">{conversationMode==='plan'?'Планирование':'Цель'}<button onClick={()=>selectConversationMode('chat')}>Вернуться к чату ×</button></div>}
-      <div hidden={showProjects}><ChatComposer fileDestination={!localProvider(selectedProvider.endpoint)?selectedProvider.name:undefined} externalFiles={Object.values(activeChat?.attachments||{}).reduce((sum,files)=>sum+files.length,0)+(activeProject?.documents.length||0)} researchMode={researchMode} onResearchMode={mode=>{setResearchMode(mode);if(activeChat)updateChat(activeChat.id,current=>({...current,researchMode:mode}));}} accessControl={settings.terminalEnabled!==false?<ChatTerminalAccess disabled={!!running}/>:undefined} key={state.activeChatId || 'welcome'} draft={editing} controls={<>{reasoningControl}{modelControl}<ContextMonitor run={activeContext} provider={selectedProvider.name} model={state.model}/></>} tools={settings.customTools} onMemory={()=>setShowMemory(true)} onMode={mode=>{if(mode==='image'||mode==='video')setMediaKind(mode);else if(mode==='deep'){const choices=reasoningState.cap?.choices;const pick=['max','xhigh','high','medium','low','on'].map(id=>choices?.find(c=>c.id===id)).find(Boolean);if(pick)setSettings(previous=>({...previous,reasoningPreferences:{...previous.reasoningPreferences,[reasoningKey(state.providerId,state.model)]:{choice:pick.id,budget:24000}}}));else setError('У этой модели нет подтверждённого режима глубокого мышления. Выберите поддерживаемую модель.');}else selectConversationMode(mode==='plan'?'plan':mode==='goal'?'goal':'chat');}} onCancelEdit={() => setEditing(null)}
+      <div hidden={showProjects}><ChatComposer fileDestination={!localProvider(selectedProvider.endpoint)?selectedProvider.name:undefined} externalFiles={Object.values(activeChat?.attachments||{}).reduce((sum,files)=>sum+files.length,0)+(activeProject?.documents.length||0)} researchMode={researchMode} onResearchMode={mode=>{setResearchMode(mode);if(activeChat)updateChat(activeChat.id,current=>({...current,researchMode:mode}));}} accessControl={settings.terminalEnabled!==false?<ChatTerminalAccess disabled={!!running}/>:undefined} key={JSON.stringify([state.activeProjectId,state.activeChatId])}
+        consentScope={consentScope} hasDraft={hasDraft} draft={editing} controls={<>{reasoningControl}{modelControl}<ContextMonitor run={activeContext} provider={selectedProvider.name} model={state.model}/></>} tools={settings.customTools} onMemory={()=>setShowMemory(true)} onMode={mode=>{if(mode==='image'||mode==='video')setMediaKind(mode);else if(mode==='deep'){const choices=reasoningState.cap?.choices;const pick=['max','xhigh','high','medium','low','on'].map(id=>choices?.find(c=>c.id===id)).find(Boolean);if(pick)setSettings(previous=>({...previous,reasoningPreferences:{...previous.reasoningPreferences,[reasoningKey(state.providerId,state.model)]:{choice:pick.id,budget:24000}}}));else setError('У этой модели нет подтверждённого режима глубокого мышления. Выберите поддерживаемую модель.');}else selectConversationMode(mode==='plan'?'plan':mode==='goal'?'goal':'chat');}} onCancelEdit={() => setEditing(null)}
         onSend={(text, attachments, search,externalConsent) => {
           if (chatController.isBusy()) return false;
           const provider = getProvider(state.providerId);
           const quick=analyzeIntent(text,[],undefined,{attachments:attachments.length>0});const localOnly=DIRECT_SEARCH.test(text.trim())||quick.goal==='clock'||quick.goal==='calculation'&&settings.enabledTools.calculate&&routeRequest(text,false).kind==='tool';
           if(!localOnly){try { reasoningBody(provider.endpoint, state.model, reasoningState.config); } catch (error) { setError(errorMessage(error)); return false; }
           if (provider.requiresKey && !settings.apiKeys[provider.id]) { setError(`Добавьте API-ключ ${provider.name} в настройках.`); setShowSettings(true); return false; }}
-          void handleSend(text, attachments, search, editing?.index,false,false,undefined,externalConsent); return true;
+          return handleSend(text, attachments, search, editing?.index,false,false,undefined,externalConsent);
         }}
         isStreaming={!!running} onStop={() => chatController.cancel()}/></div>
     </main>
@@ -562,7 +606,7 @@ export default function App() {
     {showSkills && <SkillsPanel settings={settings} onUpdate={partial => setSettings(previous => ({ ...previous, ...partial }))} onClose={() => setShowSkills(false)}/>}
     {showHistory && <HistoryModal key={showHistory} state={state} initialArchive={showHistory === 'archive'} onSelect={openChat} onRestore={id => updateChat(id, chat => ({ ...chat, archived: false }))} onClose={() => setShowHistory(null)}/>}
     {showMemory&&<MemoryPanel items={state.memories||[]} onUpdate={memories=>setState(previous=>({...previous,memories}))} onClose={()=>setShowMemory(false)} onOpen={id=>{if(state.chats[id]){setShowMemory(false);openChat(id);}}}/>}
-    {mediaKind&&<MediaStudio key={mediaKind} onResult={saveMediaResult} kind={mediaKind} keys={settings.apiKeys} onClose={()=>setMediaKind(null)}/>}
+    {mediaKind&&<MediaStudio target={mediaTarget} key={mediaKind} onResult={saveMediaResult} kind={mediaKind} keys={settings.apiKeys} onClose={()=>setMediaKind(null)}/>}
     {showData && <DataModal state={state} onImport={imported => setState(imported)} onClose={() => setShowData(false)}/>}
     {showCoding && <Suspense fallback={<div className="modal-overlay">Открываю редактор…</div>}><CodingWorkbench key={`${activeProject?.id || 'none'}:${effectiveDirectory || ''}`}
       root={effectiveDirectory} name={activeProject?.name || 'DabsteB (DB AI)'} session={activeProject?.coding}

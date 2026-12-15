@@ -41,7 +41,7 @@ export function extractHtml(html:string,url:string):WebDocument {
   const authorData=article?.author;const author=meta('author')||(typeof authorData==='string'?authorData:authorData&&typeof authorData==='object'?String((authorData as {name?:unknown}).name||''):'')||undefined;
   const tables=walk(container).filter(node=>node.tagName==='table').slice(0,15).map(tableText);
   const next=nodes.find(node=>node.tagName==='a'&&(attr(node,'rel').split(' ').includes('next')||/^(?:следующая|далее|next)(?:\s|$)/i.test(normalized(text(node)))));
-  const absolute=(value:string)=>{try{return publicUrl(new URL(value,url).href)||undefined;}catch{return undefined;}};
+  const absolute=(value:string)=>{if(!value.trim())return;try{return publicUrl(new URL(value,url).href)||undefined;}catch{return undefined;}};
   const articleLinks=[...new Map(readable.filter(node=>node.tagName==='a').flatMap(node=>{
     const target=absolute(attr(node,'href')),label=normalized(text(node));
     if(!target||target.replace(/\/$/,'')===url.replace(/\/$/,'')||label.length<28||label.length>400)return [];
@@ -62,9 +62,19 @@ export async function readPublicPage(url:string,options:{signal?:AbortSignal;pag
     const task=pdfjs.getDocument({data:data.bytes});const abort=()=>{void task.destroy();};options.signal?.addEventListener('abort',abort,{once:true});
     try{
       const pdf=await task.promise;let text='';let pages=0;const info=await pdf.getMetadata().catch(()=>null);
-      for(let page=1;page<=Math.min(pdf.numPages,60)&&text.length<120000;page++){options.signal?.throwIfAborted();const content=await(await pdf.getPage(page)).getTextContent();text+=`\n[Страница ${page}]\n`+content.items.map(item=>'str'in item?item.str:'').join(' ');pages++;}
+      let extracted=0;
+      for(let page=1;page<=Math.min(pdf.numPages,60)&&text.length<120000;page++){
+        options.signal?.throwIfAborted();
+        const content=await(await pdf.getPage(page)).getTextContent();
+        const body=normalized(content.items.map(item=>'str'in item?item.str:'').join(' '));
+        if(body){
+          extracted+=body.length;
+          text+=`\n[Страница ${page}]\n`+body;
+        }
+        pages++;
+      }
       const metadata=info?.info as {Title?:string;Author?:string}|undefined;
-      return {url:data.url,title:metadata?.Title||new URL(data.url).pathname.split('/').pop()||'PDF',author:metadata?.Author,text:text.slice(0,120000),headings:[],tables:[],retrievedAt:new Date().toISOString(),pages,status:text.length>80?'read':'unavailable',...(text.length<80?{error:'PDF не содержит извлекаемого текста. OCR не подключён.'}:{})};
+      return {url:data.url,title:metadata?.Title||new URL(data.url).pathname.split('/').pop()||'PDF',author:metadata?.Author,text:text.slice(0,120000),headings:[],tables:[],retrievedAt:new Date().toISOString(),pages,status:extracted>80?'read':'unavailable',...(extracted<=80?{error:extracted?'В PDF недостаточно извлекаемого текста.':'PDF не содержит извлекаемого текста. OCR не подключён.'}:{})};
     }finally{options.signal?.removeEventListener('abort',abort);await task.destroy();}
   }
   if(/wordprocessingml|spreadsheetml/.test(data.mime)){
