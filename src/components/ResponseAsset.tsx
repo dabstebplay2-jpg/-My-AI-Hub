@@ -1,3 +1,4 @@
+import {readFile,stat} from '@tauri-apps/plugin-fs';
 import {useState} from 'react';
 import {createPortal} from 'react-dom';
 import {FileText,Maximize2,X,Download} from 'lucide-react';
@@ -20,7 +21,7 @@ export function ResponseAsset({asset,label,caption}:{asset?:Asset;label?:string;
     setError('');if(!asset.path){setPreview(asset);return;}setLoading(true);
     try{
       // Explicit user action, using the existing native FS scope. Never evaluate the file.
-      const {readFile,stat}=await import('@tauri-apps/plugin-fs');
+
       if((await stat(asset.path)).size>20*1024*1024)throw new Error('Предпросмотр доступен для файлов до 20 МБ.');
       const bytes=await readFile(asset.path);const {parseFile}=await import('../core/fileParser');
       const result=await parseFile(new File([bytes],asset.name));if(result.type==='error')throw new Error(result.error);
@@ -28,8 +29,8 @@ export function ResponseAsset({asset,label,caption}:{asset?:Asset;label?:string;
     }catch(e){setError(e instanceof Error?e.message:'Файл недоступен. Возможно, он перемещён или удалён.');}finally{setLoading(false);}
   };
   return <span className={`response-asset ${asset.kind}`}>
-    {asset.kind==='image'?<><button className="inline-image-button" aria-label={'Открыть изображение: '+(label||asset.name)} onClick={()=>void open()}>{asset.dataUrl?<img src={asset.dataUrl} alt={label||asset.name}/>:asset.url?<SafeMedia url={asset.url} title={label||asset.name}/>:null}<Maximize2 size={15}/></button>{(caption||asset.caption)&&<span className="asset-caption">{caption||asset.caption}</span>}</>:<button className="response-file" disabled={loading} onClick={()=>void open()}><FileText size={20}/><span><strong>{label||asset.name}</strong><small>{asset.path||({attachment:'Вложение',artifact:'Артефакт',created:'Созданный файл',web:'Источник'}[asset.origin])}{loading?' · Читаю…':''}</small></span></button>}
-    {asset.text!==undefined&&asset.kind==='file'&&<button className="icon-btn" aria-label={'Сохранить копию '+asset.name} onClick={()=>void saveTextFile(asset.text!,asset.name).catch(()=>setError('Не удалось сохранить копию.'))}><Download size={15}/></button>}
+    {asset.kind==='image'?<><button className="inline-image-button" aria-label={'Открыть изображение: '+(label||asset.name)} onClick={()=>void open()}>{asset.dataUrl?<img src={asset.dataUrl} alt={label||asset.name}/>:asset.url?<SafeMedia url={asset.url} title={label||asset.name}/>:null}<Maximize2 size={15}/></button>{(caption||asset.caption)&&<span className="asset-caption">{caption||asset.caption}</span>}</>:<button className="response-file" disabled={loading} onClick={()=>void open()}><FileText size={20}/><span><strong>{label||asset.name}</strong><small>{asset.path||({attachment:'Вложение',artifact:'Артефакт',created:'Созданный файл',web:'Источник',generated:'Генерация'}[asset.origin])}{loading?' · Читаю…':''}</small></span></button>}
+    {asset.text!==undefined&&asset.kind==='file'&&<button className="icon-btn" title="Сохранить текст (.txt)" aria-label={'Сохранить текст (.txt) из '+asset.name} onClick={()=>void saveTextFile(asset.text!,/\.txt$/i.test(asset.name)?asset.name:asset.name+'.txt').catch(()=>setError('Не удалось сохранить текст.'))}><Download size={15}/></button>}
     {error&&<span className="inline-error" role="alert">{error}</span>}{preview&&createPortal(<AssetDialog asset={preview} onClose={()=>setPreview(null)}/>,document.body)}
   </span>;
 }

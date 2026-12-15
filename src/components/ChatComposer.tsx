@@ -17,16 +17,17 @@ interface Recognition {
 }
 interface Props {
   fileDestination?:string;externalFiles?:number;
+  consentScope?:object; hasDraft?:React.RefObject<boolean>;
   researchMode?:ResearchMode;onResearchMode?:(mode:ResearchMode)=>void;
   controls?: React.ReactNode; accessControl?:React.ReactNode;
   onMemory?:()=>void;
   onMode?: (mode:string)=>void;
   tools?: {id:string;name:string;enabled:boolean}[];
-  onSend: (text: string, attachments: Attachment[], search: SearchMode,externalConsent?:boolean) => boolean;
+  onSend: (text: string, attachments: Attachment[], search: SearchMode,externalConsent?:boolean) => boolean | Promise<boolean>;
   isStreaming: boolean; onStop: () => void; draft: ComposerDraft | null; onCancelEdit: () => void;
 }
 
-export function ChatComposer({ onSend, isStreaming, onStop, draft, onCancelEdit,controls,accessControl,onMemory,onMode,tools=[],researchMode='smart',onResearchMode,fileDestination,externalFiles=0 }: Props) {
+export function ChatComposer({ onSend, isStreaming, onStop, draft, onCancelEdit,controls,accessControl,onMemory,onMode,tools=[],researchMode='smart',onResearchMode,fileDestination,externalFiles=0,consentScope,hasDraft }: Props) {
   const [text, setText] = useState('');
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [menu, setMenu] = useState(false);
@@ -37,7 +38,10 @@ export function ChatComposer({ onSend, isStreaming, onStop, draft, onCancelEdit,
   const [loading, setLoading] = useState(false);
   const [consent,setConsent]=useState(false);
   const externalCount=fileDestination?externalFiles+attachments.length:0;
-  useEffect(()=>setConsent(false),[fileDestination,externalCount]);
+  useEffect(()=>setConsent(false),[fileDestination,externalCount,attachments,consentScope]);
+  useEffect(()=>{
+    if(hasDraft)hasDraft.current=!!(draft||text||attachments.length||loading||listening);
+  },[hasDraft,draft,text,attachments,loading,listening]);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const imageInput = useRef<HTMLInputElement>(null);
@@ -92,10 +96,10 @@ export function ChatComposer({ onSend, isStreaming, onStop, draft, onCancelEdit,
     catch (error) { setError(errorMessage(error)); }
     finally { setLoading(false); setMenu(false); }
   }
-  function send() {
+  async function send() {
     if (isStreaming || loading || (!text.trim() && !attachments.length)) return;
     if(externalCount&&!consent){setError('Подтвердите передачу материалов выбранному внешнему провайдеру.');return;}
-    if (!onSend(expandCodingCommand(text.trim()), attachments, search,externalCount>0&&consent)) return;
+    if (!await onSend(expandCodingCommand(text.trim()), attachments, search,externalCount>0&&consent)) return;
     recognition.current?.stop(); setText(''); setAttachments([]); setError(''); setMenu(false);setConsent(false);
   }
   return <div className="composer-container">
@@ -105,7 +109,7 @@ export function ChatComposer({ onSend, isStreaming, onStop, draft, onCancelEdit,
       {draft && <div className="edit-banner">{draft.index === undefined ? 'Контекст из проекта · новое сообщение' : 'Редактирование · последующие ответы будут заменены'}<button className="icon-btn" aria-label="Отменить редактирование" onClick={onCancelEdit}><X size={14}/></button></div>}
       {/^\/\w*$/.test(text) && <div className="composer-commands">{CODING_COMMANDS.filter(item => item.name.startsWith(text)).map(item => <button key={item.name} title={item.prompt} onClick={() => { setText(item.name + ' '); textareaRef.current?.focus(); }}>{item.name}<small>{item.label}</small></button>)}</div>}
       {loading && <div className="edit-banner">Читаю вложения…</div>}
-      {externalCount>0&&<label className="attachment-consent"><input type="checkbox" checked={consent} onChange={event=>{setConsent(event.target.checked);setError('');}}/>Разрешаю передать материалы ({externalCount}) провайдеру {fileDestination} в этом запросе. История может содержать ранее прикреплённые файлы и результаты локальных инструментов.</label>}
+      {externalCount>0&&<label className="attachment-consent"><input type="checkbox" checked={consent} onChange={event=>{setConsent(event.target.checked);setError('');}}/>Разрешаю передать материалы ({externalCount}) провайдеру {fileDestination} в этом запросе. Контекст может включать историю, память, правки, данные форм и результаты локальных инструментов.</label>}
       {error && <div className="composer-error" role="alert"><AlertCircle size={14}/>{error}</div>}
       {attachments.length > 0 && <div className="composer-attachments">{attachments.map((attachment, index) => <div className="attachment-preview" key={`${attachment.name}-${index}`}>
         {attachment.dataUrl ? <img src={attachment.dataUrl} alt={attachment.name}/> : <FileText size={18}/>}<span title={attachment.error||attachment.document?.warnings.join('\n')}>{attachment.error?'⚠ ':''}{attachment.name}</span><button aria-label={`Убрать ${attachment.name}`} onClick={() => setAttachments(previous => previous.filter((_, i) => i !== index))}><X size={13}/></button>

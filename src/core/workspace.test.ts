@@ -6,7 +6,7 @@ import {modelRef} from './model-catalog';
 function fixture(): AppState {
   const project = { ...newProject(), name: 'Разработка', instructions: 'Используй TypeScript', documents: [{ id: 'doc', name: 'brief.txt', text: 'Цель: локальное приложение' }] };
   const chat = { ...newChat(project.id), title: 'Настройки', messages: [{ role: 'user' as const, content: 'Где лежит единорог?' }, { role: 'assistant' as const, content: 'В папке проекта.' }] };
-  chat.attachments[0] = [{ name: 'notes.txt', type: 'text/plain', text: 'evidence' }];
+  chat.attachments[0] = [{ id: 'attachment_notes', name: 'notes.txt', type: 'text/plain', text: 'evidence' }];
   chat.sources[1] = [{ title: 'Docs', url: 'https://example.com/docs', snippet: 'source evidence' }];
   chat.toolContexts[1] = 'tool evidence'; chat.reasonings[1] = 'reasoning';
   chat.generationModels[1] = { provider: 'Test', model: 'test-model' };
@@ -122,4 +122,23 @@ it('migrates legacy chat routes from the last explicit provider, preserving orph
  const state=parseWorkspace({providerId:'removed',model:'old-id',chats:{a:{messages:[],generationModels:{1:{provider:'Ollama (Локально)',model:'local'},3:{provider:'DabsteB',model:'Локальный калькулятор'}}},b:{messages:[],modelSelection:{connectionId:'missing',modelId:'same'}},c:{messages:[],generationModels:{1:{provider:'Unknown service',model:'opaque'}}}}});
  expect(state.providerId).toBe('removed');expect(state.model).toBe('old-id');expect(state.chats.a.modelSelection).toEqual(modelRef('ollama','local'));expect(state.chats.b.modelSelection?.connectionId).toBe('missing');expect(state.chats.c.modelSelectionIssue).toContain('Выберите подключение');expect(state.chats.c.generationModels[1].model).toBe('opaque');
  const restored=parseWorkspace(JSON.parse(JSON.stringify(state)));expect(restored.chats.a.modelSelection).toEqual(state.chats.a.modelSelection);expect(restored.chats.b.modelSelection).toEqual(state.chats.b.modelSelection);
+});
+
+it('recovers registered legacy generations while leaving ordinary Markdown and the text model alone',()=>{
+  const chat=newChat();
+  chat.messages=[{role:'user',content:'Сделай фото'},{role:'assistant',content:'![Изображение 1](https://example.org/a(1).png)'},
+    {role:'user',content:'Покажи пример'},{role:'assistant',content:'![Изображение 1](https://example.org/other.png)'}];
+  chat.generationModels[1]={provider:'Медиа',model:'image-only'};
+  chat.steps[1]=[{kind:'action',text:'Генерация изображения'},{kind:'observation',text:'Медиа API вернул результат'}];
+  const state={...EMPTY_STATE,chats:{[chat.id]:chat}};
+  const restored=parseWorkspace(state).chats[chat.id];
+  expect(restored.media).toEqual({1:['https://example.org/a(1).png']});
+  expect(restored.messages[1].content).toContain('(asset:generated-0)');
+  expect(restored.messages[3].content).toBe(chat.messages[3].content);
+  expect(restored.modelSelection).toBeUndefined();
+  expect(restored.modelSelectionIssue).toBeUndefined();
+  expect(forkChat(restored,0).media).toEqual({});
+  expect(forkChat(restored,1).media).toEqual(restored.media);
+  chat.messages[1].content='![Изображение 1](file:///invalid.png)';
+  expect(parseWorkspace(state).chats[chat.id].media).toEqual({});
 });

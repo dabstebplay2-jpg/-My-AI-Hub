@@ -6,7 +6,8 @@ import {DEFAULT_SETTINGS} from '../types';
 import {systemTime} from '../time-context';
 import {fallbackPlan,searchTerms} from './planner';
 import {rankSources} from './ranking';
-import {answerEvidence,synthesisPacket,synthesizeResearch} from './synthesis';
+import {answerEvidence,extractiveResearchAnswer,synthesisPacket,synthesizeResearch} from './synthesis';
+import {auditCitations} from './runtime';
 import {createResearchRunner} from './session';
 import {restoreResearch} from './restore';
 import type {AnswerGeneration,ResearchReport} from './types';
@@ -67,6 +68,51 @@ it('does not substitute an intermediate report for the final answer',async()=>{
 it('rejects invented numeric claims even when the model attaches a real citation',async()=>{
  vi.mocked(streamChat).mockImplementation(async function*(){yield {type:'content',text:'Баннер Альфа гарантированно выдаёт 999999 наград. [1](https://source1.example.org/genshin-banners)'};});
  const result=await synthesizeResearch(fixtureReport(),model);expect(result.text).not.toContain('999999');expect(result.text).toContain('30 ноября');
+});
+function singleArticle(question:string,text:string,url='https://news.example/ai-release'):ResearchReport{
+ const report=fixtureReport();
+ report.plan=fallbackPlan(question,[],'smart',systemTime(new Date('2026-11-15T12:00:00+03:00'),'Europe/Moscow'));
+ report.sources=[{...report.sources[0],url,title:'Python and artificial intelligence',snippet:text,publishedAt:'2026-11-14T09:00:00+03:00'}];
+ report.documents=[{...report.documents[0],url,text,title:report.sources[0].title}];
+ report.evidence=[];report.claims=[];
+ return report;
+}
+it('distinguishes dotted versions without requiring a version prefix',async()=>{
+ const text='Обновление Python 3.13.4 содержит несколько исправлений и улучшений стандартной библиотеки.';
+ const report=singleArticle('Что известно о Python?',text);
+ vi.mocked(streamChat).mockImplementationOnce(async function*(){yield {type:'content',text:text.replace('3.13.4','9.99.9')+' [1]'};})
+   .mockImplementation(async function*(){yield {type:'content',text:text+' [1]'};});
+ const result=await synthesizeResearch(report,model);
+ expect(streamChat).toHaveBeenCalledTimes(2);
+ expect(result.text).toContain('Python 3.13.4');
+ expect(result.text).not.toContain('9.99.9');
+});
+it('accepts a publication date found only in the cited article metadata',async()=>{
+ const text='Исследователи искусственного интеллекта представили модель ИИ для перевода текста на разные языки.';
+ const report=singleArticle('Новости ИИ за вчера',text);
+ vi.mocked(streamChat).mockImplementation(async function*(){yield {type:'content',text:'2026-11-14 '+text+' [1]'};});
+ const result=await synthesizeResearch(report,model);
+ expect(streamChat).toHaveBeenCalledOnce();
+ expect(result.text).toContain('2026-11-14 '+text);
+});
+it('validates generated links with balanced parentheses and keeps rejecting unrelated links',async()=>{
+ const url='https://en.wikipedia.org/wiki/AI_(disambiguation)';
+ const text='В английском языке аббревиатура AI может обозначать искусственный интеллект.';
+ const report=singleArticle('Что такое ИИ?',text,url);
+ vi.mocked(streamChat).mockImplementation(async function*(){yield {type:'content',text:text+' [1]'};});
+ const result=await synthesizeResearch(report,model);
+ expect(streamChat).toHaveBeenCalledOnce();
+ expect(result.text).toContain('[1]('+url+')');
+ const other='https://example.org/Other_(meaning)';
+ expect(auditCitations(result.text+' [2]('+other+')',report)).toEqual([other]);
+});
+it('labels fast-mode snippets honestly when generation fails',()=>{
+ const text='В английском языке аббревиатура AI может обозначать искусственный интеллект.';
+ const report=singleArticle('Что такое ИИ?',text);
+ report.mode='fast';report.documents=[];report.sources[0].readStatus='snippet';
+ const fallback=extractiveResearchAnswer(report);
+ expect(fallback).toContain('Поисковый анонс');
+ expect(fallback).not.toContain('по прочитанным страницам');
 });
 it('separates query instructions from topic terms and excludes same-domain irrelevant results',()=>{
  const terms=searchTerms(question);expect(terms).not.toMatch(/используй|проверь|укажи/iu);

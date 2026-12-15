@@ -10,7 +10,7 @@ export const codeSearch = (root: string, query: string) => command<{ hits: { pat
 export const codeApply = (root: string, edits: FileEdit[], label: string) => command<CodeCheckpoint>('code_apply', { root, edits, label });
 export const codeCheckpoints = (root: string) => command<CheckpointSummary[]>('code_checkpoints', { root });
 export const codeRestore = (root: string, id: string) => command<CodeCheckpoint>('code_restore', { root, id });
-export const codeGit = (root: string) => command<GitOverview>('code_git', { root });
+export const codeGit = (root: string, path = '') => command<GitOverview>('code_git', { root, path });
 export const codeCancel = (id: string) => command<void>('code_cancel', { id });
 export type AccessMode = 'always_ask' | 'auto' | 'full';
 export type CommandShell = 'powershell' | 'cmd' | 'python';

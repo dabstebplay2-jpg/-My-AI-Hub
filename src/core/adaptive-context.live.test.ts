@@ -1,14 +1,14 @@
-import {syntheticComparisonReport} from './fixtures/research-replay';
-import {expect,it,vi} from 'vitest';
-import {mkdirSync,readFileSync,writeFileSync} from 'node:fs';
-import {syntheticFullInstructions,syntheticLegacySystem} from './fixtures/adaptive-instructions';
-import {streamToolAgent} from './tool-agent';
-import {chatSystemInstructions} from './request-context';
-import {selectCapabilityGroups,chatToolDefinitions,executeChatTool,type ChatToolRuntime} from './chat-tools';
-import {DEFAULT_SETTINGS} from './types';
-import {estimateRequestTokens,fitRequestContext} from './generation-policy';
-import {resolveModelCapabilities} from './model-capabilities';
-import {streamChat,type ChatMessage,type RequestContextDiagnostic} from './providers/openai-compatible';
+import { syntheticComparisonReport } from './fixtures/research-replay';
+import { expect,it,vi } from 'vitest';
+import { mkdirSync,readFileSync,writeFileSync } from 'node:fs';
+import { syntheticFullInstructions,syntheticLegacySystem } from './fixtures/adaptive-instructions';
+import { streamToolAgent } from './tool-agent';
+import { chatSystemInstructions } from './request-context';
+import { selectCapabilityGroups,chatToolDefinitions,executeChatTool,type ChatToolRuntime } from './chat-tools';
+import { DEFAULT_SETTINGS } from './types';
+import { estimateRequestTokens,fitRequestContext } from './generation-policy';
+import { resolveModelCapabilities } from './model-capabilities';
+import { type ChatMessage,type RequestContextDiagnostic } from './providers/openai-compatible';
 vi.mock('./native',async original=>({...await original<object>(),request:(url:string,options:RequestInit)=>fetch(url,options)}));
 
 it.skipIf(!process.env.DABSTEB_ADAPTIVE_LIVE)('real installed LFM at 8192 answers hello with complete unchanged instructions',async()=>{

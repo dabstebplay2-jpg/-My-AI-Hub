@@ -1,5 +1,9 @@
-use std::{sync::{atomic::Ordering, Mutex}, time::Duration};
-use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+use std::{sync::Mutex, time::Duration};
+#[cfg(windows)]
+use std::sync::atomic::Ordering;
+#[cfg(windows)]
+use tauri::Emitter;
+use tauri::{AppHandle, Manager, State, WebviewWindow};
 use crate::{CodingRuntime, public_web::WebRuntime, workspace::{main_window, Result}};
 
 #[derive(Default)]
@@ -7,6 +11,7 @@ pub struct Shutdown(Mutex<Lifecycle>);
 
 #[derive(Default)]
 struct Lifecycle {
+    #[cfg(windows)]
     next_id: u32,
     pending: Option<ExitAttempt>,
 }
@@ -30,6 +35,14 @@ impl Shutdown {
 }
 
 #[cfg(windows)]
+#[tauri::command]
+pub fn runtime_request_exit(window: WebviewWindow, app: AppHandle) -> Result<()> {
+    main_window(&window)?;
+    request_exit(&app);
+    Ok(())
+}
+
+#[cfg(windows)]
 pub fn request_exit(app: &AppHandle) {
     let shutdown = app.state::<Shutdown>();
     let id = {
@@ -45,7 +58,17 @@ pub fn request_exit(app: &AppHandle) {
     tauri::async_runtime::spawn(async move {
         let result = finish_exit(&app, id).await;
         match result {
-            Ok(()) => app.exit(0),
+            Ok(()) => {
+                // Retry only after the renderer has flushed its workspace. An unavailable
+                // Docker daemon must not veto an otherwise successful shutdown.
+                let sandboxes = app.state::<CodingRuntime>().sandboxes.clone();
+                match tauri::async_runtime::spawn_blocking(move || crate::processes::cleanup_sandboxes(&sandboxes)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => eprintln!("Sandbox cleanup failed: {error}"),
+                    Err(error) => eprintln!("Sandbox cleanup task failed: {error}"),
+                }
+                app.exit(0)
+            }
             Err(error) => {
                 if let Ok(mut lifecycle) = app.state::<Shutdown>().0.lock() {
                     lifecycle.pending = None;
@@ -67,7 +90,6 @@ async fn finish_exit(app: &AppHandle, id: u32) -> Result<()> {
         cancel.store(true, Ordering::Relaxed);
     }
     app.state::<WebRuntime>().cancel_all()?;
-    app.state::<crate::poll_http::PollHttp>().cancel(None)?;
     app.emit_to("main", "runtime-exit-requested", id).map_err(|e| e.to_string())?;
     let wait = async {
         loop {
@@ -93,18 +115,14 @@ pub async fn runtime_drain(window: WebviewWindow, app: AppHandle, shutdown: Stat
     if shutdown.pending()? != Some(id) { return Err("Попытка выхода уже завершена.".into()); }
     let coding = app.state::<CodingRuntime>();
     let web = app.state::<WebRuntime>();
-    let poll = app.state::<crate::poll_http::PollHttp>();
     let wait = async {
         loop {
-            if coding.jobs.lock().map_err(|e| e.to_string())?.is_empty() && web.is_idle()? && poll.is_idle()? { return Ok::<(), String>(()); }
+            if coding.jobs.lock().map_err(|e| e.to_string())?.is_empty() && web.is_idle()? { return Ok::<(), String>(()); }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     };
     tokio::time::timeout(Duration::from_secs(12), wait).await
-        .map_err(|_| "Задачи ещё завершаются. Повторите выход.".to_string())??;
-    let sandboxes = coding.sandboxes.clone();
-    tauri::async_runtime::spawn_blocking(move || crate::processes::cleanup_sandboxes(&sandboxes))
-        .await.map_err(|e| e.to_string())?
+        .map_err(|_| "Задачи ещё завершаются. Повторите выход.".to_string())?
 }
 
 #[tauri::command]

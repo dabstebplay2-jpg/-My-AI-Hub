@@ -1,6 +1,6 @@
 import type { ChatSession } from './types';
 import {streamChat,type StreamParams} from './providers/openai-compatible';
-export interface MemoryItem { id: string; text: string; sourceChat: string; updatedAt: number; disabled?: boolean }
+export interface MemoryItem { id: string; text: string; sourceChat: string; updatedAt: number; disabled?: boolean; pending?: boolean }
 const words=(text:string)=>[...new Set(text.toLowerCase().replace(/(.)\1+/gu,'$1').match(/[\p{L}\d]{3,}/gu)||[])].map(word=>word.replace(/(?:ами|ями|ого|ему|ах|ях|ом|ем|ой|ей|а|я|ы|и|у|ю|е)$/u,''));
 function memoryId(text:string){let hash=2166136261;for(const char of text)hash=Math.imul(hash^char.charCodeAt(0),16777619);return (hash>>>0).toString(36);}
 const stop=new Set(words('можешь посмотреть говорили говорили мы тобой про это что когда найти раньше чатах чаты сообщения помнишь вспомни расскажи пожалуйста было меня тебе'));
@@ -31,12 +31,23 @@ export function memoryEvidence(chats:Record<string,ChatSession>,text:string,chat
 export function verifiedMemories(value:unknown,evidence:{text:string;chatId:string}[]):MemoryItem[]{
  if(!Array.isArray(value))return [];
  return value.slice(0,3).flatMap(item=>{
-  if(!item||typeof item.text!=='string'||item.text.length>400||privateText(item.text)||!Array.isArray(item.evidence))return [];
-  const quotes=item.evidence.filter((q:unknown):q is string=>typeof q==='string'&&q.length>=8);
-  if(new Set(quotes).size<2)return [];
-  const matched=evidence.filter(row=>quotes.some((quote:string)=>row.text.includes(quote)));
-  if(new Set(matched.map(row=>row.text)).size<2)return [];
-  return [{id:'learned-'+memoryId(words(item.text).sort().join('-')),text:item.text,sourceChat:matched.at(-1)!.chatId,updatedAt:Date.now()}];
+  if(!item||typeof item.text!=='string'||!item.text.trim()||item.text.length>400||privateText(item.text)||!Array.isArray(item.evidence))return [];
+  const quotes = new Set<string>();
+  for (const quote of item.evidence) {
+    if (typeof quote !== 'string' || quote.trim().length < 8) return [];
+    quotes.add(quote.trim());
+  }
+  if (quotes.size < 2) return [];
+  // Every quote needs a source. The same fragment repeated in two messages
+  // cannot substitute for a second, fabricated quote.
+  const matched = new Set<typeof evidence[number]>();
+  for (const quote of quotes) {
+    const sources = evidence.filter(row => row.text.includes(quote));
+    if (!sources.length) return [];
+    for (const source of sources) matched.add(source);
+  }
+  if(new Set([...matched].map(row=>row.text)).size<2)return [];
+  return [{id:'learned-'+memoryId(words(item.text).sort().join('-')),text:item.text,sourceChat:[...matched].at(-1)!.chatId,updatedAt:Date.now(),disabled:true,pending:true}];
  });
 }
 export async function suggestMemories(chats:Record<string,ChatSession>,text:string,chatId:string,params:Omit<StreamParams,'messages'>,projectId?:string|null):Promise<MemoryItem[]>{
@@ -50,4 +61,11 @@ export async function suggestMemories(chats:Record<string,ChatSession>,text:stri
  return verifiedMemories(JSON.parse(output.replace(/^```(?:json)?\s*|\s*```$/g,'')),evidence);
  }catch{return [];}
 }
-export function normalizeMemories(value:unknown):MemoryItem[]{return Array.isArray(value)?value.flatMap(item=>item&&typeof item.id==='string'&&typeof item.text==='string'?[{id:item.id,text:item.text.slice(0,1000),sourceChat:typeof item.sourceChat==='string'?item.sourceChat:'',updatedAt:Number(item.updatedAt)||0,disabled:item.disabled===true}]:[]).slice(-300):[];}
+export function normalizeMemories(value: unknown): MemoryItem[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap(item => item && typeof item.id === 'string' && typeof item.text === 'string' ? [{
+    id: item.id, text: item.text.slice(0, 1000), sourceChat: typeof item.sourceChat === 'string' ? item.sourceChat : '',
+    updatedAt: Number(item.updatedAt) || 0, disabled: item.disabled === true || item.pending === true,
+    ...(item.pending === true ? { pending: true } : {}),
+  }] : []).slice(-300);
+}

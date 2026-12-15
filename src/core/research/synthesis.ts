@@ -8,6 +8,7 @@ import {auditGrounding,readableEvidence} from './evidence';
 import {canonicalPublic,rankSources} from './ranking';
 import {semanticAnchors,topicFocusMatches} from './planner';
 import {auditCitations} from './runtime';
+import {readCitations} from './citations';
 import {nameAliases,containsName} from '../entity-target';
 import type {ResearchReport,ResearchSource,AnswerGeneration} from './types';
 import {groundedResearchFallback} from './answers';
@@ -67,7 +68,7 @@ function cleanFallbackExcerpt(value:string,title:string,limit:number):string{
   return excerpt(useful.replace(/(?:\s*[.…]{2,})+\s*$/u,'').trim(),limit).replace(/\s*[.…]{2,}\s*$/u,'').trim();
 }
 /** Each retained quote carries its own citation, even after context compaction. */
-export function synthesisPacket(report:ResearchReport,evidence:AnswerEvidence[],tokenBudget:number,fitsRequest?:(packet:string)=>boolean):string{
+export function synthesisPacket(_report:ResearchReport,evidence:AnswerEvidence[],tokenBudget:number,fitsRequest?:(packet:string)=>boolean):string{
   const parts:string[]=[];const counts=new Map<number,number>();
   const ordered:AnswerEvidence[]=[];
   // Cover independent sources before spending the remaining budget on detail.
@@ -123,14 +124,16 @@ export function extractiveResearchAnswer(report:ResearchReport,evidence=answerEv
     selected.push(item);perSource.set(item.source.id,1);if(selected.length>=(brief?3:5))break;
   }
   if(!selected.length)return unavailableResearchAnswer(report);
-  const lines=['## Что удалось узнать','Ниже — короткая выжимка по прочитанным страницам. Повторы и вводные фразы сайтов убраны; поисковые сниппеты не выдаются за прочитанные статьи.'];
+  const lines=['## Что удалось узнать',selected.some(item=>item.source.readStatus!=='read')
+    ?'В подборку включены поисковые анонсы. Для них полный текст страниц не проверен.'
+    :'Ниже — короткая выжимка по прочитанным страницам.'];
   const official=selected.filter(item=>item.source.quality==='primary');
   const thirdParty=selected.filter(item=>item.source.quality!=='primary');
   const render=(title:string,items:AnswerEvidence[])=>{
     if(!items.length)return;lines.push('### '+title);
     for(const item of items){
       const source=item.source;const rumor=/слив|утечк|инсайдер|слух|по предварительн|ожидается|может появиться/iu.test(source.title+' '+item.text);
-      const label=rumor?'⚠️ Предварительно: ':'';
+      const label=(source.readStatus==='read'?'':'Поисковый анонс · ')+(rumor?'⚠️ Предварительно: ':'');
       const excerptText=cleanFallbackExcerpt(item.text,source.title,brief?220:300);
       const published=source.publishedAt?` · ${source.publishedAt.slice(0,10)}`:'';
       lines.push(`- ${label}**${source.title.slice(0,110)}** — ${excerptText} [${source.id}](${source.url})${published}`);
@@ -147,16 +150,22 @@ function synthesisIssues(text:string,report:ResearchReport,evidence:AnswerEviden
   const issues=auditGrounding(text,report);
   if(!text.trim()||/^\s*(?:\[Сводка доказательств|РЕАЛЬНЫЕ РЕЗУЛЬТАТЫ|Исследование завершено частично\. Дальнейшее)/u.test(text))issues.push('Технический отчёт не является ответом на вопрос.');
   const validSources=new Set(evidence.map(item=>canonicalPublic(item.source.url)));
-  const links=[...text.matchAll(/\[[^\]]+\]\((https?:\/\/[^\s)]+)\)/g)].map(m=>canonicalPublic(m[1]));
+  const {urls,prose}=readCitations(text);
+  const links=urls.map(canonicalPublic);
   if(!links.some(url=>validSources.has(url)))issues.push('Привяжи проверяемые сведения к точным Markdown-ссылкам на прочитанные источники.');
-  if(auditCitations(text,report).length)issues.push('В ответе есть ссылки вне сохранённых источников.');
+  if(auditCitations(text,report,urls).length)issues.push('В ответе есть ссылки вне сохранённых источников.');
   const uncited=text.split(/\n\s*\n/u).some(block=>block.trim().length>70&&!/^\s*#|:\s*$/.test(block)&&!/^\s*(?:Не удалось|Не подтвержден|Подтверждений|Актуальность|Эти данные не|Сведения приведены)/iu.test(block)&&!evidence.some(item=>block.includes(item.source.url)||block.includes(item.source.url+'/')));
   if(uncited)issues.push('Сопроводи каждый абзац с проверяемыми сведениями ссылкой на подтверждающий источник; в том числе первый абзац.');
   if(/[а-яё]/iu.test(report.plan.question)&&!/[а-яё]/iu.test(text))issues.push('Ответ должен быть на русском языке.');
   if(!topicFocusMatches(text,report.plan.intent))issues.push('Ответ не раскрывает предмет исходного вопроса.');
-  const numbers=(value:string)=>(value.match(/\d+(?:[.,]\d+)*/g)||[]).map(n=>String(Number(n.replace(',','.'))));
+  // Keep version components and ISO dates intact. A publication date supports that
+  // date only, not arbitrary numerical claims using the same month, day or year.
+  const numbers=(value:string)=>(value.match(/\b\d{4}-\d{2}-\d{2}\b|\d+(?:[.,]\d+)*/g)||[]).map(n=>n.replace(',','.'));
   const supported=new Set(numbers(evidence.map(item=>item.text).join('\n')+'\n'+report.plan.question));
-  const prose=text.replace(/\[[^\]]*\]\([^)]*\)/g,'').replace(/^\s*\d+[.)]\s+/gm,'');
+  for(const item of evidence){
+    const {url,publishedAt}=item.source;
+    if(publishedAt&&links.includes(canonicalPublic(url)))supported.add(publishedAt.slice(0,10));
+  }
   const unknown=[...new Set(numbers(prose).filter(n=>!supported.has(n)))];
   if(unknown.length)issues.push('Числа '+unknown.slice(0,8).join(', ')+' не подтверждены переданными материалами; убери их или укажи пробел.');
   return [...new Set(issues)];

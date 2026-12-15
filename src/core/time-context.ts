@@ -15,6 +15,25 @@ export function timeRange(question:string,clock=systemTime()):TimeRange|undefine
   const q=question.toLowerCase(),today=clock.date,zone=clock.timeZone,now=Date.parse(clock.now);
   const range=(kind:TimeRange['kind'],start:string|undefined,end:string,label:string):TimeRange=>({kind,start,end,startDate:start?systemTime(new Date(start),zone).date:undefined,endDate:systemTime(new Date(Date.parse(end)-1),zone).date,timeZone:zone,label});
   const start=(d:string)=>dayStart(d,zone).toISOString();
+  const dated=q.replace(/\b(\d{1,2})\.(\d{1,2})\.(20\d{2})\b/g,
+    (_,day,month,year)=>year+'-'+month.padStart(2,'0')+'-'+day.padStart(2,'0'));
+  const dates=(dated.match(/\b20\d{2}-\d{2}-\d{2}\b/g)||[]).filter(d=>{
+    const parsed=Date.parse(d);
+    return Number.isFinite(parsed)&&new Date(parsed).toISOString().slice(0,10)===d;
+  });
+  if(dates.length){
+    const [first,second]=dates;
+    const prefix=dated.slice(0,dated.indexOf(first)).trimEnd();
+    if(second&&/(?:^|\s)(?:с|from|между|between)$/u.test(prefix))return range('between',start(first),start(calendarAdd(second,1)),dates.join(' — '));
+    if(/(?:^|\s)(?:с|после|after|since|from)$/u.test(prefix)){
+      const exclusive=/(?:после|after)$/u.test(prefix);
+      return range('after',start(exclusive?calendarAdd(first,1):first),clock.now,(exclusive?'После ':'С ')+first);
+    }
+    if(/(?:^|\s)(?:до|по|before|as of|по состоянию на)$/u.test(prefix))return range('before',undefined,start(calendarAdd(first,1)),'По '+first);
+    if(/(?:^|\s)(?:за|на|on)$/u.test(prefix)||/новост|latest news|recent announcements/u.test(q)){
+      return range('day',start(first),start(calendarAdd(first,1)),first);
+    }
+  }
   if(/вчера|\byesterday\b/u.test(q)){const d=calendarAdd(today,-1);return range('day',start(d),start(today),'Вчера');}
   if(/сегодня|\btoday\b/u.test(q))return range('day',start(today),clock.now,'Сегодня');
   if(/более\s+свеж|посвеж|поновее|свежее|more recent|fresher/u.test(q))return range('rolling',new Date(now-86400000).toISOString(),clock.now,'Последние 24 часа');
@@ -25,10 +44,6 @@ export function timeRange(question:string,clock=systemTime()):TimeRange|undefine
   if(/прошл[оы]м?\s+месяц|прошл[ыо][йм]\s+месяц|\blast month\b/u.test(q)){const end=today.slice(0,7)+'-01',d=new Date(end+'T12:00:00Z');d.setUTCMonth(d.getUTCMonth()-1);return range('month',start(d.toISOString().slice(0,10)),start(end),'Прошлый календарный месяц');}
   const rolling=q.match(/(?:последни[ехй]\s+|last\s+|past\s+)(\d+|семь|семи|seven|три|three)\s*(?:дн[яей]|days?)/u);
   const days=rolling?({'семь':7,'семи':7,seven:7,'три':3,three:3}[rolling[1]]||Number(rolling[1])):/недел|\bweek\b/u.test(q)?7:/месяц|\bmonth\b/u.test(q)?30:undefined;
-  const dates=q.match(/\b20\d{2}-\d{2}-\d{2}\b/g)?.filter(d=>!Number.isNaN(Date.parse(d))&&new Date(d+'T12:00:00Z').toISOString().slice(0,10)===d)||[];
-  if(dates.length>=2&&/(?:с |from |между |between )/u.test(q))return range('between',start(dates[0]),start(calendarAdd(dates[1],1)),dates.join(' — '));
-  if(dates.length&&/(?:после|начиная с|\bafter\b|\bsince\b|\bс\s+20)/u.test(q))return range('after',start(/после|\bafter\b/u.test(q)?calendarAdd(dates[0],1):dates[0]),clock.now,'После '+dates[0]);
-  if(dates.length&&/(?:до|\bbefore\b|as of|по состоянию на)/u.test(q))return range('before',undefined,start(calendarAdd(dates[0],1)),'По '+dates[0]);
   if(days&&days>0&&days<=36600)return range('rolling',new Date(now-days*86400000).toISOString(),clock.now,`Последние ${days} дней`);
   if(/новост|latest news|recent announcements|более свеж|поновее/u.test(q))return range('rolling',new Date(now-7*86400000).toISOString(),clock.now,'Последние семь дней');
   return;

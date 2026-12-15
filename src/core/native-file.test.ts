@@ -1,5 +1,5 @@
-import {afterEach,beforeEach,expect,it,vi} from 'vitest';
-import {executeApprovedFile} from './approved-command';
+import { beforeEach,expect,it,vi } from 'vitest';
+import { executeApprovedFile } from './approved-command';
 import * as native from './coding-native';
 vi.mock('./coding-native',()=>({prepareNativeFile:vi.fn(),writeNativeFile:vi.fn(),codeApproveCommand:vi.fn()}));
 beforeEach(()=>{vi.resetAllMocks();vi.mocked(native.codeApproveCommand).mockResolvedValue();vi.mocked(native.prepareNativeFile).mockResolvedValue({id:'grant',root:'C:/test',command:'New file',operation:'create_file',scope:'host',shell:'powershell',timeout:60,needsApproval:true,approved:false});vi.mocked(native.writeNativeFile).mockResolvedValue({FullName:'C:/test/a.html',Length:25000,Words:3000,Verified:true});});

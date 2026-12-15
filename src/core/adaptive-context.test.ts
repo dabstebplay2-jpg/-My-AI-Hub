@@ -1,19 +1,18 @@
-import {beforeEach,describe,expect,it,vi} from 'vitest';
-import {request} from './native';
-import {capabilitiesFromMetadata,resolveModelCapabilities,resetCapabilitiesCache,countInputTokens,serviceURL} from './model-capabilities';
-import {resetModelContextCache,resolveModelContext,ModelPreparationError} from './model-context';
-import {streamChat,resetRequestTokenCalibration,type ChatMessage,type StreamParams,type RequestContextDiagnostic} from './providers/openai-compatible';
-import {chatSystemInstructions,contextBreakdown} from './request-context';
-import {chatToolDefinitions,selectCapabilityGroups,type ChatToolRuntime} from './chat-tools';
-import {DEFAULT_SETTINGS} from './types';
-import {ContextCapacityError,estimateRequestTokens,fitRequestContext} from './generation-policy';
-import {redactExecutionEvent,restoreExecution,newExecution} from './execution';
-import {streamToolAgent} from './tool-agent';
+import { beforeEach,describe,expect,it,vi } from 'vitest';
+import { request } from './native';
+import { capabilitiesFromMetadata,resolveModelCapabilities,resetCapabilitiesCache,countInputTokens,serviceURL } from './model-capabilities';
+import { resetModelContextCache,resolveModelContext,ModelPreparationError } from './model-context';
+import { streamChat,resetRequestTokenCalibration,type ChatMessage,type StreamParams,type RequestContextDiagnostic } from './providers/openai-compatible';
+import { chatSystemInstructions,contextBreakdown } from './request-context';
+import { chatToolDefinitions,selectCapabilityGroups,type ChatToolRuntime } from './chat-tools';
+import { DEFAULT_SETTINGS } from './types';
+import { ContextCapacityError,estimateRequestTokens,fitRequestContext } from './generation-policy';
+import { redactExecutionEvent,restoreExecution,newExecution } from './execution';
+import { streamToolAgent } from './tool-agent';
 
 vi.mock('./native',()=>({request:vi.fn()}));
 const endpoint='http://fixture/chat';
 const tool={type:'function' as const,function:{name:'read_file',description:'Read a file',parameters:{type:'object',properties:{path:{type:'string'}},required:['path']}}};
-const native=()=>new Response(JSON.stringify({message:{content:'Готово'},done:true,prompt_eval_count:40,eval_count:3})+'\n');
 const sse=()=>new Response('data: {"choices":[{"delta":{"content":"Готово"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
 beforeEach(()=>{vi.resetAllMocks();resetModelContextCache();resetCapabilitiesCache();resetRequestTokenCalibration();vi.spyOn(console,'debug').mockImplementation(()=>{});vi.mocked(request).mockImplementation(async()=>sse());});
 function capacity(window:number){return capabilitiesFromMetadata({endpoint,model:'any-model'},'compatible',{context_length:window,supports_tools:true,supports_vision:true,max_output_tokens:window/2});}

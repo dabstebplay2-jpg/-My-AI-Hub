@@ -20,9 +20,9 @@ it('adds and edits a local model connection without changing its ID or losing th
 });
 it('polls a media job without resubmitting generation and restores its saved ID',async()=>{
  vi.mocked(request).mockResolvedValueOnce(new Response('{"id":"job-test","status":"pending"}')).mockResolvedValueOnce(new Response('{"id":"job-test","status":"completed","data":{"url":"https://cdn.example/video.mp4"}}'));
- const onResult=vi.fn();const view=render(<MediaStudio kind="video" keys={{polza:'fixture'}} onClose={vi.fn()} onResult={onResult}/>);const user=userEvent.setup();await user.type(screen.getByLabelText('Описание'),'Test landscape');await user.click(screen.getByRole('button',{name:'Создать'}));await screen.findByText('Задача: job-test');
- view.unmount();render(<MediaStudio kind="video" keys={{polza:'fixture'}} onClose={vi.fn()} onResult={onResult}/>);expect(screen.getByText('Задача: job-test')).toBeTruthy();await user.click(screen.getByRole('button',{name:'Проверить статус'}));await waitFor(()=>expect(onResult).toHaveBeenCalledTimes(1));
- expect(vi.mocked(request).mock.calls.map(call=>call[1]?.method)).toEqual(['POST','GET']);expect(onResult.mock.calls[0][0].urls).toEqual(['https://cdn.example/video.mp4']);
+ const origin={chatId:"one",projectId:"first"};const onResult=vi.fn();const view=render(<MediaStudio target={origin} kind="video" keys={{polza:'fixture'}} onClose={vi.fn()} onResult={onResult}/>);const user=userEvent.setup();await user.type(screen.getByLabelText('Описание'),'Test landscape');await user.click(screen.getByRole('button',{name:'Создать'}));await screen.findByText('Задача: job-test');
+ view.unmount();render(<MediaStudio target={{chatId:"other",projectId:"other"}} kind="video" keys={{polza:'fixture'}} onClose={vi.fn()} onResult={onResult}/>);expect(screen.getByText('Задача: job-test')).toBeTruthy();await user.click(screen.getByRole('button',{name:'Проверить статус'}));await waitFor(()=>expect(onResult).toHaveBeenCalledTimes(1));
+ expect(vi.mocked(request).mock.calls.map(call=>call[1]?.method)).toEqual(['POST','GET']);expect(onResult.mock.calls[0][1]).toEqual(origin);expect(onResult.mock.calls[0][0].urls).toEqual(['https://cdn.example/video.mp4']);
 });
 it('maps slider positions to exact supported effort values only',()=>{
  const cap=documentedCapability(getProvider('openai'),'gpt-6.1-sol');const onChange=vi.fn();render(<ReasoningSelector state={{key:"fixture",cap,loading:false,error:'',config:{capability:cap,choice:'auto',budget:4096},refresh:vi.fn()}} onChange={onChange}/>);

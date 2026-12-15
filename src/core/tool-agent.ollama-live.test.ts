@@ -1,14 +1,13 @@
-import {expect,it,vi} from 'vitest';
-import {existsSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,rmdirSync,unlinkSync,writeFileSync} from 'node:fs';
-import {execFile} from 'node:child_process';
+import { expect,it,vi } from 'vitest';
+import { existsSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,rmdirSync,unlinkSync,writeFileSync } from 'node:fs';
 import path from 'node:path';
-import {tmpdir} from 'node:os';
-import {streamToolAgent} from './tool-agent';
-import {chatToolDefinitions,executeChatTool,type ChatToolRuntime} from './chat-tools';
-import {getToolDiagnostics} from './tool-diagnostics';
-import {DEFAULT_SETTINGS} from './types';
-import type {ReasoningCapability} from './reasoning';
-import {executeApprovedFile} from './approved-command';
+import { tmpdir } from 'node:os';
+import { streamToolAgent } from './tool-agent';
+import { chatToolDefinitions,executeChatTool,type ChatToolRuntime } from './chat-tools';
+import { getToolDiagnostics } from './tool-diagnostics';
+import { DEFAULT_SETTINGS } from './types';
+import type { ReasoningCapability } from './reasoning';
+import { executeApprovedFile } from './approved-command';
 import * as nativeCommands from './coding-native';
 
 // The live check uses the production dispatcher and provider transport; only the

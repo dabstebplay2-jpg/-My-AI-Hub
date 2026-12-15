@@ -3,7 +3,7 @@ import { cleanup, render, screen, waitFor, within } from '@testing-library/react
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
-import { EMPTY_STATE, newChat, newProject,parseWorkspace } from './core/workspace';
+import { exportChat, EMPTY_STATE, newChat, newProject,parseWorkspace } from './core/workspace';
 import {newExecution} from './core/execution';
 import { legacyWorkspace, readWorkspace, writeWorkspace } from './core/storage';
 import { fetchModels, streamChat } from './core/providers/openai-compatible';
@@ -336,4 +336,84 @@ describe('daily workspace workflows', () => {
  it('stops a chat waiting for approval and revokes its native ticket',async()=>{const user=await start();mockChatCommand();await send(user,'Выполни команду Get-Location');await screen.findByRole('region',{name:'Подтверждение действия'});await user.click(screen.getByRole('button',{name:'Остановить генерацию'}));await screen.findByText('Генерация остановлена.',{selector:'.message-text p'});expect(codingNative.codeRun).not.toHaveBeenCalled();expect(codingNative.codeApproveCommand).toHaveBeenCalledWith('chat-grant',false);expect(screen.queryByRole('region',{name:'Подтверждение действия'})).toBeNull();});
  it('regenerates the answer without running the command again',async()=>{const user=await start();mockChatCommand();await send(user,'Выполни команду Get-Location');await user.click(await screen.findByRole('button',{name:'Разрешить один раз'}));await screen.findByText('Фактический результат терминала');await waitFor(()=>expect(screen.queryByRole('button',{name:'Остановить генерацию'})).toBeNull());const buttons=screen.getAllByRole('button',{name:'Перегенерировать ответ'});await user.click(buttons.at(-1)!);expect(screen.getByRole('dialog',{name:'Передача материалов провайдеру'})).toBeTruthy();expect(streamChat).toHaveBeenCalledTimes(3);await user.click(screen.getByRole('button',{name:'Передать и продолжить'}));await waitFor(()=>expect(streamChat).toHaveBeenCalledTimes(4));expect(codingNative.codeRun).toHaveBeenCalledTimes(1);});
 
+});
+
+describe('Draft and media ownership',()=>{
+  it('keeps unsent text when the selected connection cannot be used',async()=>{
+    const state=fixture();
+    state.chats.c1.modelSelectionIssue='BAD_CONNECTION';
+    state.projects.p1.documents=[];
+    vi.mocked(readWorkspace).mockResolvedValue(state);
+    const user=await start();
+    await send(user,'Сохрани этот черновик');
+    await screen.findByText(/BAD_CONNECTION/);
+    expect((screen.getByRole('textbox',{name:'Сообщение'}) as HTMLTextAreaElement).value).toBe('Сохрани этот черновик');
+    expect(streamChat).not.toHaveBeenCalled();
+  });
+
+  it('does not transfer a welcome draft or consent to another project with the same document count',async()=>{
+    const user=await start();
+    await user.click(screen.getByRole('button',{name:'Луна'}));
+    await user.type(screen.getByRole('textbox',{name:'Сообщение'}),'Приватный черновик');
+    await user.click(screen.getByRole('checkbox',{name:/Разрешаю передать материалы/}));
+    await user.click(screen.getByRole('button',{name:'Приватный'}));
+    expect((screen.getByRole('textbox',{name:'Сообщение'}) as HTMLTextAreaElement).value).toBe('');
+    expect((screen.getByRole('checkbox',{name:/Разрешаю передать материалы/}) as HTMLInputElement).checked).toBe(false);
+  });
+
+  it('protects an unsent follow-up from the automatic switch to a new branch',async()=>{
+    const user=await start();
+    const composer=screen.getByRole('textbox',{name:'Сообщение'}) as HTMLTextAreaElement;
+    await user.type(composer,'Черновик ответа');
+    await user.click(screen.getByRole('button',{name:'Перегенерировать ответ'}));
+    expect(await screen.findByText(/Сначала отправьте или уберите черновик/)).toBeTruthy();
+    expect(composer.value).toBe('Черновик ответа');
+    expect(streamChat).not.toHaveBeenCalled();
+  });
+
+  async function beginImage(){
+    const user=await start();
+    let finish!:(r:Response)=>void;
+    const pending=new Promise<Response>(resolve=>{finish=resolve;});
+    vi.mocked(request).mockImplementation(async url=>String(url).includes('images/generations')?pending:Response.json({data:[]}));
+    await user.click(screen.getByRole('button',{name:'Прикрепить файлы'}));
+    await user.click(screen.getByText('Генерация фото'));
+    await user.type(screen.getByLabelText('Описание'),'demo request');
+    await user.click(screen.getByText('Создать'));
+    await user.click(screen.getByLabelText('Закрыть генерацию'));
+    return {user,finish};
+  }
+
+  it('asks where to keep a completed image if its source was deleted',async()=>{
+    const {user,finish}=await beginImage();
+    await user.click(screen.getByRole('button',{name:'Действия: Первый диалог'}));
+    await user.click(screen.getByRole('button',{name:'Удалить чат'}));
+    await user.click(screen.getByRole('button',{name:'Удалить окончательно'}));
+    finish(Response.json({data:[{b64_json:'AAAA'}]}));
+    await screen.findByText(/Исходный чат генерации недоступен/);
+    expect(screen.queryByAltText('Изображение 1')).toBeNull();
+    await user.click(screen.getByRole('button',{name:'Добавить в текущий чат'}));
+    expect(await screen.findByAltText('Изображение 1')).toBeTruthy();
+    await waitFor(()=>{const state=vi.mocked(writeWorkspace).mock.calls.at(-1)?.[0];expect(state?.chats[state.activeChatId!]?.media?.[1]).toHaveLength(1);});
+    const saved=vi.mocked(writeWorkspace).mock.calls.at(-1)![0];
+    expect(saved.chats.c1).toBeUndefined();
+    expect(saved.chats[saved.activeChatId!].media?.[1]).toHaveLength(1);
+  });
+
+  it('routes a delayed image to its source chat and restores the actual image after reopening',async()=>{
+    const {user,finish}=await beginImage();
+    await user.click(screen.getByRole('button',{name:'Новый чат'}));
+    finish(Response.json({data:[{b64_json:'AAAA'}]}));
+    await waitFor(()=>expect(vi.mocked(writeWorkspace).mock.calls.at(-1)?.[0].chats.c1.messages.at(-2)?.content).toEqual('demo request'),{timeout:2500});
+    const saved=vi.mocked(writeWorkspace).mock.calls.at(-1)![0];
+    expect(saved.activeChatId).not.toBe('c1');
+    expect(screen.queryByAltText('Изображение 1')).toBeNull();
+    const restored=parseWorkspace(JSON.parse(JSON.stringify(saved)));
+    expect(restored.chats.c1.media?.[3]).toEqual(['data:image/png;base64,AAAA']);
+    expect(exportChat(restored.chats.c1)).toContain('data:image/png;base64,AAAA');
+    cleanup();
+    vi.mocked(readWorkspace).mockResolvedValue({...restored,activeChatId:'c1',activeProjectId:'p1'});
+    render(<App/>);
+    expect((await screen.findByAltText('Изображение 1')).getAttribute('src')).toBe('data:image/png;base64,AAAA');
+  });
 });

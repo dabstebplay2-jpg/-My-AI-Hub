@@ -6,8 +6,10 @@ import type { AppState } from './types';
 
 const KEY = 'ai-hub-workspace-v21';
 export function legacyWorkspace(): AppState {
-  try { return parseWorkspace(JSON.parse(localStorage.getItem(KEY) || localStorage.getItem('ai-hub-vision-v20') || 'null')); }
-  catch { return { ...EMPTY_STATE, chats: {}, projects: {} }; }
+  const raw = localStorage.getItem(KEY) ?? localStorage.getItem('ai-hub-vision-v20');
+  if (raw === null) return { ...EMPTY_STATE, chats: {}, projects: {} };
+  // An unreadable history must never be treated as an empty first run.
+  return parseWorkspace(JSON.parse(raw));
 }
 
 export async function readWorkspace(): Promise<AppState | null> {

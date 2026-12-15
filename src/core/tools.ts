@@ -6,6 +6,12 @@ import { cleanSearchIntent, isSafeSource, relevantSources } from './search-polic
 import {runHttpTool,type HttpTool} from './custom-tools';
 import {calculate} from './calculator';
 import {DEFAULT_SEARXNG_URL,searchSearxng} from './search-transport';
+import {makeBudget,reservePaidRequest,searchMedia} from './research/providers';
+import {defaultSearchOptions} from './research/types';
+import {relevantExcerpts} from './research/excerpts';
+import {readPublicPage} from './research/reader';
+import {fallbackPlan} from './research/planner';
+import {runResearch,researchContext} from './research/runtime';
 
 export interface ToolArgs {
   image_search:{queries:string[]};
@@ -19,7 +25,7 @@ export interface ToolArgs {
   local_search: { query: string; path?: string };
 }
 export interface ToolResult { text: string; sources: Source[]; ok: boolean; diagnostics?: string[]; research?:import('./research/types').ResearchReport; media?:import('./research/types').MediaItem[];document?:import('./research/types').WebDocument }
-type SearchSettings = Pick<AppSettings, 'apiKeys' | 'searchProvider' | 'customSearch' | 'customLocalSearch'>;
+type SearchSettings = Pick<AppSettings, 'apiKeys' | 'searchProvider' | 'customSearch' | 'customLocalSearch' | 'searchOptions'>;
 type Row = Record<string, unknown>;
 const TEXT_EXTENSIONS = /\.(txt|md|mdx|json|jsonl|js|jsx|ts|tsx|html|css|scss|py|csv|rs|toml|yaml|yml|xml|log|sh|sql|ini|env)$/i;
 const MAX_FILE_SIZE = 1024 * 1024;
@@ -131,12 +137,18 @@ export async function webSearch(queries: string[], settings: SearchSettings, sig
     ? [...(settings.customSearch?.enabled?['custom']:[]),'searxng', 'purili', ...['tavily', 'brave', 'serper'].filter(p => settings.apiKeys[p]), 'duckduckgo']
     : [settings.searchProvider];
   const diagnostics = new Set<string>();
+  const budget=makeBudget('fast',settings.searchOptions?.paidRequestLimit??defaultSearchOptions.paidRequestLimit);
+  const exhausted='Достигнут лимит платных поисковых запросов.';
   let localSearchUnavailable = false;
   const used = new Set<string>();
   const overall = signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000);
   const results = await Promise.allSettled(uniqueQueries.map(async query => {
     for (const provider of providers) {
       overall.throwIfAborted();
+      if(!reservePaidRequest(provider,budget)){
+        diagnostics.add(exhausted);
+        continue;
+      }
       try {
         const batch = await providerDeadline(async deadline => provider==='custom' ? rows(await runHttpTool(settings.customSearch as HttpTool,query,deadline)) : searchWith(provider, query, settings, deadline,message=>diagnostics.add(message)), overall);
         const normalized = relevantSources(normalizeSources(batch, 200), [query], intent || query);
@@ -161,6 +173,7 @@ export async function webSearch(queries: string[], settings: SearchSettings, sig
   signal?.throwIfAborted();
   const sources = relevantSources(normalizeSources(results.flatMap(result => result.status === 'fulfilled' ? result.value.map(s => ({ ...s, content: s.snippet })) : []), 200), uniqueQueries, intent || uniqueQueries[0]);
   const warnings = [...diagnostics].join('; ');
+  if(!sources.length&&diagnostics.has(exhausted))return {ok:false,sources:[],text:'Поиск не удался. '+exhausted,diagnostics:[...diagnostics]};
   if (!sources.length) return { ok: false, sources: [], text: 'Поиск не удался. Не удалось получить подходящие источники по вашему запросу.' + (localSearchUnavailable ? '\n\nЛокальный SearXNG недоступен. Запустите Docker Desktop и контейнер SearXNG или настройте другой поисковый провайдер.' : ''), diagnostics: [...diagnostics] };
   const text = sources.map((source, i) => `[${i + 1}] ${source.title}\n${source.url}\n${source.snippet}`).join('\n\n');
   return { ok: true, sources, text: `Провайдеры: ${[...used].join(', ')}. Источников: ${sources.length}; запросов: ${uniqueQueries.length}.\n${warnings ? `Замечания: ${warnings}\n` : ''}\n${text}` };
@@ -209,12 +222,12 @@ export async function executeTool<T extends ToolName>(tool: T, args: ToolArgs[T]
     signal?.throwIfAborted();
     if (tool === 'web_search') {
       const search = args as ToolArgs['web_search'];
-      if(search.mode){const {runResearch,researchContext}=await import('./research/runtime');const report=await runResearch({question:search.intent||search.queries[0]||'',queries:search.queries,history:search.history,mode:search.mode,settings:settings as AppSettings,signal:signal||AbortSignal.timeout(90000),...search.researchOptions});return {ok:report.sources.length>0,text:researchContext(report,search.researchOptions?.model?.protocol==='ollama'||search.researchOptions?.model?.providerId==='ollama'),sources:report.sources,research:report};}
+      if(search.mode){const report=await runResearch({question:search.intent||search.queries[0]||'',queries:search.queries,history:search.history,mode:search.mode,settings:settings as AppSettings,signal:signal||AbortSignal.timeout(90000),...search.researchOptions});return {ok:report.sources.length>0,text:researchContext(report,search.researchOptions?.model?.protocol==='ollama'||search.researchOptions?.model?.providerId==='ollama'),sources:report.sources,research:report};}
       return await webSearch(search.queries, settings, signal, search.intent);
     }
     if(tool==='image_search'||tool==='video_search'){
-      const {fallbackPlan}=await import('./research/planner');const {searchMedia,makeBudget}=await import('./research/providers');const queries=(args as ToolArgs['image_search']).queries;const plan=fallbackPlan(queries[0]||'');plan.queries=queries.slice(0,3);
-      const media=await searchMedia(plan,tool==='image_search'?'image':'video',settings as AppSettings,'smart',makeBudget('smart',(settings as AppSettings).searchOptions?.paidRequestLimit??2),signal||AbortSignal.timeout(30000));
+      const queries=(args as ToolArgs['image_search']).queries;const plan=fallbackPlan(queries[0]||'');plan.queries=queries.slice(0,3);
+      const media=await searchMedia(plan,tool==='image_search'?'image':'video',settings as AppSettings,'smart',makeBudget('smart',settings.searchOptions?.paidRequestLimit??defaultSearchOptions.paidRequestLimit),signal||AbortSignal.timeout(30000));
       return {ok:media.length>0,text:media.length?JSON.stringify(media):'Тематические материалы не найдены или доступные поисковые API не поддерживают этот вид поиска.',media,sources:[...new Map(media.map(item=>[item.sourceUrl,{url:item.sourceUrl,title:item.title,snippet:item.author||''}])).values()]};
     }
     if(tool==='local_search'&&settings.customLocalSearch?.enabled){
@@ -223,9 +236,8 @@ export async function executeTool<T extends ToolName>(tool: T, args: ToolArgs[T]
     }
     if(tool==='calculate')return {ok:true,text:`${(args as ToolArgs['calculate']).expression} = ${calculate((args as ToolArgs['calculate']).expression)}`,sources:[]};
     if(tool==='read_webpage'){
-      const {readPublicPage}=await import('./research/reader');const read=args as ToolArgs['read_webpage'];const document=await readPublicPage(read.url,{signal,pages:read.focus?1:2,...read.readOptions});
+      const read=args as ToolArgs['read_webpage'];const document=await readPublicPage(read.url,{signal,pages:read.focus?1:2,...read.readOptions});
       if(document.status!=='read')return {ok:false,text:document.error||'Страница не прочитана.',sources:[],document};
-      const {relevantExcerpts}=await import('./research/excerpts');
       const excerpt=relevantExcerpts([document.text,...document.tables].join('\n\n'),(args as ToolArgs['read_webpage']).focus||'',6500);
       return {ok:true,text:`Прочитана страница ${document.url}\nЗаголовок: ${document.title}\nАвтор: ${document.author||'не указан'}\nДата: ${document.publishedAt||'не установлена'}\nСтраниц: ${document.pages}\n\n${excerpt}`,sources:[{url:document.url,title:document.title,snippet:excerpt.slice(0,500),publishedAt:document.publishedAt,author:document.author}],document};
     }

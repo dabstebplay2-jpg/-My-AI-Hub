@@ -32,6 +32,21 @@ describe('source validation', () => {
 });
 
 describe('multi-query search', () => {
+  it.each(['tavily','brave','serper'] as const)('does not contact %s for a direct /search with a zero paid limit', async searchProvider=>{
+    const result=await executeTool('web_search',{queries:['Ollama']},null,{
+      ...DEFAULT_SETTINGS,searchProvider,apiKeys:{[searchProvider]:'fixture'},searchOptions:{paidRequestLimit:0},
+    });
+    expect(nativeFetch).not.toHaveBeenCalled();
+    expect(result.ok).toBe(false);
+    expect(result.text).toContain('лимит платных');
+  });
+  it('shares the direct paid budget across concurrent queries, including failed requests',async()=>{
+    vi.mocked(nativeFetch).mockResolvedValue(new Response('',{status:503}));
+    await webSearch(['Ollama tutorial','Ollama tools','Ollama API'],{
+      ...DEFAULT_SETTINGS,searchProvider:'tavily',apiKeys:{tavily:'fixture'},searchOptions:{paidRequestLimit:1},
+    });
+    expect(nativeFetch).toHaveBeenCalledTimes(1);
+  });
   it('starts requests concurrently and limits repeated domains while starting query requests concurrently', async () => {
     const releases: ((res: Response) => void)[] = [];
     vi.mocked(nativeFetch).mockImplementation(() => new Promise(resolve => releases.push(resolve)));

@@ -27,13 +27,15 @@ export function rankSources(rows:Partial<ResearchSource>[],plan:SearchPlan,limit
     if(!entities.length&&tokens.length&&!tokens.some(word=>evidence.toLowerCase().includes(/[а-яё]/i.test(word)&&word.length>5?word.slice(0,-2):word)))continue;
     const versions=searchVersions(plan.intent);if(versions.some(version=>!searchVersions(evidence).some(value=>value===version||value.startsWith(version+'.'))))continue;
     const published=row.publishedAt?Date.parse(row.publishedAt):NaN;
-    if(plan.asOf&&Number.isFinite(published)&&published>Date.parse(plan.asOf+'T23:59:59Z'))continue;
+    // For news with a local interval, its boundaries already include the UTC offset and DST.
+    const localPeriod=plan.kind==='news'?plan.timeRange:undefined;
+    if(!localPeriod&&plan.asOf&&Number.isFinite(published)&&published>Date.parse(plan.asOf+'T23:59:59Z'))continue;
     if(plan.kind==='news'){
       if(row.collection&&!allowNewsCollections)continue;
       const path=new URL(url).pathname.replace(/\/+$/,'');
       if(!allowNewsCollections&&(!path||/^\/(?:en|ru|news|blog|press|articles|category|topics?|tags?)(?:\/(?:news|blog))?$/i.test(path)||/^\/(?:tag|tags|topic|topics|category|categories)\//i.test(path)||/\/(?:itogi\/(?:nedelya|den|mesyats)|weekly|latest-news)$/i.test(path)))continue;
       const reference=plan.asOf?Date.parse(plan.asOf+'T23:59:59Z'):Date.now();
-      if(Number.isFinite(published)&&(reference-published)>(plan.freshnessDays||14)*86400000)continue;
+      if(!localPeriod&&Number.isFinite(published)&&(reference-published)>(plan.freshnessDays||14)*86400000)continue;
       if(plan.timeRange&&Number.isFinite(published)&&!dateInRange(row.publishedAt,plan.timeRange))continue;
       if(plan.timeRange&&row.eventDate&&!dateInRange(row.eventDate,plan.timeRange))continue;
       // After reading, undated pages cannot substantiate a fresh news item.
@@ -43,7 +45,7 @@ export function rankSources(rows:Partial<ResearchSource>[],plan:SearchPlan,limit
     const primary=primarySource(url);const title=source.title.toLowerCase();
     if(/casino|казино|free money|купить аккаунт|download crack|торрент скачать|buy followers/i.test(evidence))continue;
     const matches=tokens.filter(word=>evidence.toLowerCase().includes(word)).length;
-    const age=(plan.asOf?Date.parse(plan.asOf+'T23:59:59Z'):Date.now())-published;const dateStatus=!Number.isFinite(published)?'unknown':age>(plan.freshnessDays||730)*86400000?'older':'matching';
+    const age=(plan.asOf?Date.parse(plan.asOf+'T23:59:59Z'):Date.now())-published;const dateStatus=!Number.isFinite(published)?'unknown':!localPeriod&&age>(plan.freshnessDays||730)*86400000?'older':'matching';
     const documentation=primary&&/документац|documentation/iu.test(plan.intent)&&/\/\/docs\.|\/docs(?:\/|$)|\/tools\/server\//i.test(url);
     const practical=plan.kind==='guide'&&plan.task?.subject&&/build|guide|гайд|билд|сборк/iu.test(source.title)?12:0;
     const score=matches+tokens.filter(word=>title.includes(word)).length*2+(primary?5:0)+(documentation?4:0)+practical+(dateStatus==='matching'?2:0)-(dateStatus==='older'&&plan.kind==='ranking'?5:0);

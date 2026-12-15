@@ -34,3 +34,24 @@ it('exports the workspace without reading API credentials from settings', async 
   expect(saveTextFile).toHaveBeenCalledWith(expect.stringContaining('ai-hub-workspace'), expect.stringMatching(/^ai-hub-backup-/));
   expect(vi.mocked(saveTextFile).mock.calls[0][0]).not.toContain('private-key');
 });
+
+it.each([true, false])('allows importing a memories-only backup or opting out for a mixed backup (only memories = %s)', async onlyMemories => {
+  const user = userEvent.setup();
+  const onImport = vi.fn();
+  const memory = { id: 'm', text: 'Preference', updatedAt: 123, sourceChat: '' };
+  const chats: typeof EMPTY_STATE.chats = onlyMemories ? {} : { imported: { ...newChat(), id: 'imported' } };
+  const json = exportWorkspace({ ...EMPTY_STATE, chats, memories: [memory] });
+  const { container } = render(<DataModal state={EMPTY_STATE} onImport={onImport} onClose={vi.fn()}/>);
+  const file = new File([json], 'backup.json', { type: 'application/json' });
+  Object.defineProperty(file, 'text', { value: async () => json });
+  await user.upload(container.querySelector<HTMLInputElement>('input[type="file"]')!, file);
+  const choice = await screen.findByRole('checkbox', { name: 'Добавить записи памяти (1)' });
+  const submit = screen.getByRole('button', { name: 'Импортировать' }) as HTMLButtonElement;
+  expect(submit.disabled).toBe(onlyMemories);
+  if (onlyMemories) await user.click(choice);
+  await user.click(submit);
+  expect(onImport).toHaveBeenCalledOnce();
+  const result = onImport.mock.calls[0][0];
+  expect(result.memories || []).toHaveLength(onlyMemories ? 1 : 0);
+  expect(Object.keys(result.chats)).toHaveLength(onlyMemories ? 0 : 1);
+});

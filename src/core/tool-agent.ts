@@ -1,7 +1,7 @@
 import {ContextCapacityError} from './generation-policy';
-import {streamChat,OutputLimitError, type ChatMessage, type StreamChunk, type StreamParams, type ToolCall, type ToolDefinition} from './providers/openai-compatible';
+import {streamChat,OutputLimitError,IncompleteStreamError, type ChatMessage, type StreamChunk, type StreamParams, type ToolCall, type ToolDefinition} from './providers/openai-compatible';
 import {toolDiagnostic} from './tool-diagnostics';
-import {DEFAULT_OUTPUT_TOKENS,MAX_OUTPUT_TOKENS,isContextOverflow,toolHistorySummary} from './generation-policy';
+import {DEFAULT_OUTPUT_TOKENS,isContextOverflow,toolHistorySummary} from './generation-policy';
 import {toolLabels,type ExecutionEvent,type ExecutionStatus} from './execution';
 import type {CommittedOperation} from './execution';
 import {extractUIBlocks} from './dynamic-ui';
@@ -42,7 +42,7 @@ export async function* streamToolAgent(params:StreamParams, options:ToolAgentOpt
   const messages:ChatMessage[]=[...params.messages];
   const secrets=[params.apiKey||'',...(options.secrets||[])];
   const retrievalCache=new Map<string,AgentResult>();
-  const completedActions=new Map<string,AgentResult>();
+  const completedActions=new Map<string,{result:AgentResult;fileContent?:string}>();
   const restoredActions=new Map((options.committed||[]).map(operation=>[operation.key,operation.result]));
   const failures=new Map<string,number>();
   const failureCategories=new Map<string,number>();
@@ -106,8 +106,17 @@ export async function* streamToolAgent(params:StreamParams, options:ToolAgentOpt
           if(researchSeen){finalReason='Доступный контекст ограничен.';tools=[];allowed.clear();messages.push({role:'user',content:'Бюджет контекста ограничен. Заверши по имеющимся фактам со ссылками, без новых инструментов.'});}
           continue;
         }
-        if(!(error instanceof OutputLimitError)||continuations>=2||outputTokens>=MAX_OUTPUT_TOKENS)throw error;
-        continuations++;outputTokens=Math.min(MAX_OUTPUT_TOKENS,outputTokens*2);
+        if(!(error instanceof OutputLimitError||error instanceof IncompleteStreamError))throw error;
+        const nextBudget=error instanceof OutputLimitError?error.nextBudget:undefined;
+        if(!nextBudget||continuations>=2){
+          // Research, UI validation and unfinished calls must not publish unverified drafts.
+          if(!content.trim()||researchSeen||options.presentationExpected||uiAttempted||calls.length||/^\s*<tool_call|<[｜|]DSML/u.test(content))throw error;
+          emit('model:'+round,'model','partial',{summary:'Ответ получен не полностью',error:error.message,elapsedMs:Date.now()-turnStarted});
+          checkpoint();options.outcome?.('partial');
+          yield {type:'content',text:(deferContent?content:'')+'\n\nОтвет неполный. '+error.message};
+          return;
+        }
+        continuations++;outputTokens=nextBudget;
         emit('model:'+round,'model','retrying',{summary:'Повтор незавершённого ответа с большим бюджетом',attempt:continuations+1});
         toolDiagnostic('agent.output_continuation',{attempt:continuations,outputTokens,completedOperations:completedActions.size},secrets);
         // No call from this unfinished turn has been dispatched. Retry exactly
@@ -140,7 +149,14 @@ export async function* streamToolAgent(params:StreamParams, options:ToolAgentOpt
     }
     if(count+calls.length>Math.min(96,maxRounds*2)){if(researchSeen){finalReason='Достигнут бюджет вызовов инструментов.';options.outcome?.('partial');checkpoint();yield {type:'content',text:partial()};return;}throw new AgentLimitError('Достигнут лимит вызовов инструментов. Выполненные шаги сохранены.');}
     messages.push({role:'assistant',content,tool_calls:calls,...(reasoning?{reasoning_content:reasoning,thinking:reasoning}:{})});
-    const executeCall=async(call:ToolCall):Promise<AgentResult|undefined>=>{
+    const appendResults=(...results:ChatMessage[])=>{
+      if(!results.length)return;
+      messages.push(...results);
+      checkpoint();
+      // User follow-ups also consume the saved results in transcript order.
+      for(const result of results)options.evidence?.(`${result.tool_name}: ${result.content}`);
+    };
+    const executeCall=async(call:ToolCall,recordResult=appendResults):Promise<AgentResult|undefined>=>{
       if(call.function.name==='dabsteb-ui')uiAttempted=true;
       checkStop();count++;
       const eventId='tool:'+round+':'+call.id;
@@ -155,25 +171,39 @@ export async function* streamToolAgent(params:StreamParams, options:ToolAgentOpt
         attempt=(failures.get(cacheKey)||0)+1;
         emit(eventId,'tool',attempt>1?'retrying':'running',{summary:toolLabels[call.function.name]||'Выполнение действия',tool:call.function.name,arguments:args,attempt});
         if(!options.execution)options.event?.('action',toolLabels[call.function.name]||call.function.name);
-        const digest=[...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(cacheKey)))].map(value=>value.toString(16).padStart(2,'0')).join('');
-        const restored=restoredActions.get(digest);
-        const cached=retrievalCache.get(cacheKey)||completedActions.get(cacheKey);
-        if(cached){result=cached;toolDiagnostic('tool.cached',{name:call.function.name,id:call.id},secrets);}
+        // A digest is only needed for cross-run mutation receipts. Awaiting a
+        // hash on each read could reorder dispatch before the settings check.
+        let digest:string|undefined;
+        if(call.function.name==='create_file'||call.function.name==='run_command'){
+          const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(cacheKey));
+          digest=[...new Uint8Array(hash)].map(value=>value.toString(16).padStart(2,'0')).join('');
+          checkStop();
+          if(!options.tools().some(tool=>tool.function.name===call.function.name))throw new Error('Инструмент выключен: '+call.function.name);
+        }
+        const restored=digest?restoredActions.get(digest):undefined;
+        // Keep the path-only receipt key for recovery across runs. Within a run
+        // only the exact original content can reuse a successful create receipt.
+        const action=completedActions.get(cacheKey);
+        const fileContent=call.function.name==='create_file'?(args as Record<string,unknown>).content:undefined;
+        const cached=retrievalCache.get(cacheKey)||action?.result;
+        if(action&&call.function.name==='create_file'&&action.fileContent!==fileContent){
+          result={ok:false,text:'Конфликт: файл уже создан с другим содержимым. Повторная запись не выполнялась.'};
+        }
+        else if(cached){result=cached;toolDiagnostic('tool.cached',{name:call.function.name,id:call.id},secrets);}
         else if(restored){result=options.verifyCommitted?await options.verifyCommitted(call.function.name,args as Record<string,unknown>,restored):{ok:false,halt:true,text:'Эта изменяющая операция уже выполнена в предыдущем запуске. Повтор не выполнялся: необходимо проверить текущее состояние.'};}
         else{
           result=await options.execute(call.function.name,args as Record<string,unknown>);
           if(result.ok&&['web_search','read_webpage'].includes(call.function.name))retrievalCache.set(cacheKey,result);
-          if(result.ok&&call.function.name==='run_python')completedActions.set(cacheKey,result);
-          if(['run_command','create_file'].includes(call.function.name)&&result.ok){completedActions.set(cacheKey,result);options.commit?.({key:digest,tool:call.function.name as CommittedOperation['tool'],result:{ok:true,text:result.text},timestamp:Date.now()});}
+          if(result.ok&&['run_command','create_file','run_python'].includes(call.function.name)){
+            completedActions.set(cacheKey,{result,fileContent:typeof fileContent==='string'?fileContent:undefined});
+            if(digest)options.commit?.({key:digest,tool:call.function.name as CommittedOperation['tool'],result:{ok:true,text:result.text},timestamp:Date.now()});
+          }
         }
       } catch(error){checkStop();result={ok:false,text:error instanceof Error?error.message:String(error)};}
       if(params.signal?.aborted&&!(result.ok&&['create_file','run_command'].includes(call.function.name)))params.signal.throwIfAborted();
       const text=JSON.stringify({ok:result.ok,result:result.text.slice(0,40000)});
       if(call.function.name==='dabsteb-ui'&&result.ok)uiSucceeded=true;
-      messages.push({role:'tool',tool_call_id:call.id,tool_name:call.function.name,content:text});
-      checkpoint();
-      // Save all actual results for later user turns, without adding hidden tool messages to the UI.
-      options.evidence?.(`${call.function.name}: ${text}`);
+      recordResult({role:'tool',tool_call_id:call.id,tool_name:call.function.name,content:text});
       emit(eventId,'tool',result.ok?'completed':result.halt?'stopped':'error',{summary:toolLabels[call.function.name]||'Действие',tool:call.function.name,arguments:args,result:result.ok?result.text:undefined,error:!result.ok?result.text:undefined,attempt,elapsedMs:Date.now()-started});
       if(!options.execution)options.event?.('observation',`${toolLabels[call.function.name]||call.function.name} · ${result.ok?'завершено':'ошибка'}`);
       toolDiagnostic('tool.result',{round,id:call.id,name:call.function.name,ok:result.ok,characters:result.text.length},secrets);
@@ -214,7 +244,11 @@ export async function* streamToolAgent(params:StreamParams, options:ToolAgentOpt
         // Retry calls in order once a failure is known, so a later member of
         // the batch cannot begin while the last permitted attempt is running.
         const width=failures.size?1:3;
-        const batch=await Promise.allSettled(calls.slice(i,i+width).map(executeCall));
+        // Ollama associates same-name results by position, without tool_call_id.
+        const ordered:ChatMessage[]=[];
+        const batch=await Promise.allSettled(calls.slice(i,i+width).map((call,index)=>
+          executeCall(call,reply=>{ordered[index]=reply;})));
+        appendResults(...ordered.filter(Boolean));
         const failed=batch.find((result):result is PromiseRejectedResult=>result.status==='rejected');
         if(failed)throw failed.reason;
         halted=batch.find((result):result is PromiseFulfilledResult<AgentResult>=>result.status==='fulfilled'&&!!result.value)?.value;

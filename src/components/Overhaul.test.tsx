@@ -1,13 +1,13 @@
 // @vitest-environment jsdom
-import {useState} from 'react';
-import {afterEach,expect,it,vi} from 'vitest';
-import {cleanup,render,screen,within} from '@testing-library/react';
+import { useState } from 'react';
+import { afterEach,expect,it,vi } from 'vitest';
+import { cleanup,render,screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import {DynamicUI} from './DynamicUI';
-import {MessageBubble} from './MessageBubble';
-import {WorkPanel,InlineWork} from './WorkPanel';
-import {DYNAMIC_UI_PROMPT,parseUIJSON,validateUIDocument,type UIValues} from '../core/dynamic-ui';
-import {newExecution} from '../core/execution';
+import { DynamicUI } from './DynamicUI';
+import { MessageBubble } from './MessageBubble';
+import { WorkPanel,InlineWork } from './WorkPanel';
+import { DYNAMIC_UI_PROMPT,parseUIJSON,validateUIDocument,type UIValues } from '../core/dynamic-ui';
+import { newExecution } from '../core/execution';
 
 afterEach(cleanup);
 it('plays a real seven-kingdom turn and selects editable resources without generated scripts',async()=>{

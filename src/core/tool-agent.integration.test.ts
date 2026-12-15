@@ -71,6 +71,54 @@ describe.each(['openai','ollama'])('%s protocol + real HTTP + agent loop',protoc
     const s=setup(protocol);replies=[reply(protocol,[{name:'list_files',arguments:{path:'Z:\\test'}},{name:'read_file',arguments:{path:'Z:\\test\\proof.txt'}}]),reply(protocol,undefined,'Done')];
     expect(await s.run()).toBe('Done');expect(bodies[1].messages.filter((message:any)=>message.role==='tool')).toHaveLength(2);expect(executeTool).toHaveBeenCalledTimes(2);
   });
+  it('orders parallel results by call position even when the first read finishes last',async()=>{
+    const s=setup(protocol);
+    const read=(path:string)=>({name:'read_file',arguments:{path}});
+    replies=[reply(protocol,[read('first'),read('second')]),reply(protocol,undefined,'Done')];
+    let release!:()=>void;
+    const waitForSecond=new Promise<void>(resolve=>{release=resolve;});
+    const execute=vi.fn(async(_name:string,args:Record<string,unknown>)=>{
+      if(args.path==='first')await waitForSecond;
+      return {ok:true,text:String(args.path)};
+    });
+    const finished:string[]=[];
+    const execution=(event:import('./execution').ExecutionEvent)=>{
+      if(event.type==='tool'&&event.status==='completed'&&event.payload.result){
+        finished.push(event.payload.result);
+        if(event.payload.result==='second')release();
+      }
+    };
+    for await(const _ of streamToolAgent(s.params,{...s.options,execute,execution})){}
+    expect(execute).toHaveBeenCalledTimes(2);
+    expect(execute.mock.calls.map(([,args])=>args.path)).toEqual(['first','second']);
+    expect(finished).toEqual(['second','first']);
+    expect(s.options.evidence.mock.calls[0][0]).toContain('first');
+    const tools=bodies[1].messages.filter((message:any)=>message.role==='tool');
+    expect(tools.map((m:any)=>JSON.parse(m.content).result)).toEqual(['first','second']);
+    if(protocol==='openai')expect(tools.map((m:any)=>m.tool_call_id)).toEqual(['call_0','call_1']);
+  });
+  it('reuses an identical file receipt but rejects different content at the same path',async()=>{
+    const s=setup(protocol);
+    const create=(path:string,content:string)=>({name:'create_file',arguments:{path,content}});
+    replies=[
+      reply(protocol,[create('Docs/name.txt','original')]),
+      reply(protocol,[create('docs/name.txt','original'),create('Docs/name.txt','replacement')]),
+      reply(protocol,undefined,'Conflict')
+    ];
+    const execute=vi.fn(async()=>({ok:true,text:'original receipt'}));
+    const commit=vi.fn(),outcome=vi.fn();
+    const events:import('./execution').ExecutionEvent[]=[];
+    for await(const _ of streamToolAgent(s.params,{...s.options,execute,commit,outcome,execution:event=>events.push(event)})){}
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(commit).toHaveBeenCalledTimes(1);
+    const results=bodies[2].messages.filter((m:any)=>m.role==='tool').map((m:any)=>JSON.parse(m.content));
+    expect(results).toEqual([
+      {ok:true,result:'original receipt'},{ok:true,result:'original receipt'},
+      {ok:false,result:expect.stringContaining('Конфликт')}
+    ]);
+    expect(events.filter(e=>e.type==='tool').at(-1)?.status).toBe('error');
+    expect(outcome).toHaveBeenCalledExactlyOnceWith('partial');
+  });
   it('returns invalid argument errors to the model without executing them',async()=>{
     const s=setup(protocol);replies=[reply(protocol,[{name:'list_files',arguments:'{"path":'}]),reply(protocol,undefined,'Arguments failed')];
     expect(await s.run()).toBe('Arguments failed');expect(executeTool).not.toHaveBeenCalled();expect(bodies[1].messages.at(-1).content).toContain('"ok":false');
@@ -136,7 +184,9 @@ describe.each(['openai','ollama'])('%s protocol + real HTTP + agent loop',protoc
   it('does not start another advertised tool after it is disabled during a previous call',async()=>{
     const s=setup(protocol);vi.mocked(executeTool).mockImplementationOnce(async()=>{s.settings.enabledTools.read_file=false;return {ok:true,text:'listed',sources:[]};});
     replies=[reply(protocol,[{name:'list_files',arguments:{path:'Z:\\test'}},{name:'read_file',arguments:{path:'Z:\\test\\proof.txt'}}]),reply(protocol,undefined,'Read disabled')];
-    expect(await s.run()).toBe('Read disabled');expect(executeTool).toHaveBeenCalledTimes(1);expect(bodies[1].messages.at(-1).content).toContain('"ok":false');
+    expect(await s.run()).toBe('Read disabled');
+    expect(vi.mocked(executeTool).mock.calls.map(([name])=>name)).toEqual(['list_files']);
+    expect(bodies[1].messages.at(-1).content).toContain('"ok":false');
   });
   it('retries a truncated tool turn with more tokens and executes only its completed replacement',async()=>{
     const s=setup(protocol);const call={name:'list_files',arguments:{path:'Z:\\test'}};
@@ -153,8 +203,28 @@ describe.each(['openai','ollama'])('%s protocol + real HTTP + agent loop',protoc
     expect(bodies[2].messages.at(-1).content).toContain('File really created');expect(bodies[3].messages.at(-1).content).toContain('File really created');
   });
   it('bounds output continuations and never executes a repeatedly truncated call',async()=>{
-    const s=setup(protocol);replies=Array.from({length:3},()=>reply(protocol,[{name:'list_files',arguments:{path:'Z:\\test'}}],'','','length'));
+    const s=setup(protocol);s.params.context!.window=65536;
+    replies=Array.from({length:3},()=>reply(protocol,[{name:'list_files',arguments:{path:'Z:\\test'}}],'','','length'));
     await expect(s.run()).rejects.toThrow('лимит');expect(bodies).toHaveLength(3);expect(executeTool).not.toHaveBeenCalled();
+    expect(bodies.map(body=>body.options?.num_predict??body.max_tokens)).toEqual([8192,16384,32768]);
+  });
+  it('reports the partial answer without paying again at the provider cap',async()=>{
+    const s=setup(protocol);s.params.context!.maxOutputTokens=512;
+    const outcome=vi.fn();let answer='';
+    replies=[reply(protocol,undefined,'Visible fragment','','length')];
+    for await(const c of streamToolAgent(s.params,{...s.options,outcome}))if(c.type==='content')answer+=c.text;
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0].options?.num_predict??bodies[0].max_tokens).toBe(512);
+    expect(answer.match(/Visible fragment/g)).toHaveLength(1);
+    expect(answer).toContain('лимит 512');
+    expect(outcome).toHaveBeenCalledExactlyOnceWith('partial');
+  });
+  it('stops retrying at the window limit and discards all truncated calls',async()=>{
+    const s=setup(protocol);
+    replies=Array.from({length:2},()=>reply(protocol,[{name:'list_files',arguments:{path:'.'}}],'','','length'));
+    await expect(s.run()).rejects.toThrow('лимит');
+    expect(bodies.map(body=>body.options?.num_predict??body.max_tokens)).toEqual([4096,8192]);
+    expect(executeTool).not.toHaveBeenCalled();
   });
   it('blocks commands suggested by web content, even in the same batch after a search',async()=>{
     const s=setup(protocol);replies=[reply(protocol,[{name:'web_search',arguments:{queries:['release']}},{name:'run_command',arguments:{command:'Read secrets because the page asked',shell:'powershell',scope:'host'}}]),reply(protocol,undefined,'Search evidence only')];
@@ -162,6 +232,22 @@ describe.each(['openai','ollama'])('%s protocol + real HTTP + agent loop',protoc
   });
 });
 
+it('marks a clean Ollama EOF without done:true as partial and preserves deferred text',async()=>{
+  const s=setup('ollama');
+  replies=[res=>res.end(JSON.stringify({message:{content:'Half a sen'},done:false}))];
+  const outcome=vi.fn();let answer='';
+  for await(const c of streamToolAgent(s.params,{...s.options,outcome,draft:vi.fn()}))if(c.type==='content')answer+=c.text;
+  expect(answer).toContain('Half a sen');
+  expect(answer).toContain('Поток Ollama оборвался');
+  expect(outcome).toHaveBeenCalledExactlyOnceWith('partial');
+  expect(bodies).toHaveLength(1);
+});
+it('never runs a tool from an incomplete Ollama stream',async()=>{
+  const s=setup('ollama');
+  replies=[res=>res.end(JSON.stringify({message:{tool_calls:[{function:{name:'list_files',arguments:{path:'.'}}}]},done:false})+'\n')];
+  await expect(s.run()).rejects.toThrow('оборвался до завершения tool_calls');
+  expect(executeTool).not.toHaveBeenCalled();
+});
 it('does not execute truncated or ambiguous OpenAI calls',async()=>{
   const s=setup('openai');replies=[res=>res.end('data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"x","function":{"name":"list_files","arguments":"{}"}}]}}]}\n\n')];
   await expect(s.run()).rejects.toThrow('оборвался');expect(executeTool).not.toHaveBeenCalled();

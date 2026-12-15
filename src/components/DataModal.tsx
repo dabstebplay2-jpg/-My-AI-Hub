@@ -9,15 +9,27 @@ import { useDialog } from './useDialog';
 export function DataModal({ state, onImport, onClose }: { state: AppState; onImport: (incoming: AppState) => void; onClose: () => void }) {
   const [error, setError] = useState(''); const [notice, setNotice] = useState('');
   const [incoming, setIncoming] = useState<string | null>(null);
-  const [preview, setPreview] = useState<{ chats: number; projects: number } | null>(null);
+  const [preview, setPreview] = useState<{ chats: number; projects: number; memories: number } | null>(null);
+  const [includeMemories, setIncludeMemories] = useState(false);
   const ref = useDialog(onClose); const fileInput = useRef<HTMLInputElement>(null);
+  function importError(error: unknown) {
+    setError(errorMessage(error));
+    setPreview(null);
+    setIncoming(null);
+    setNotice('');
+  }
   function prepare(json: string) {
     try {
       const imported = importWorkspace(json, state);
       setIncoming(json);
-      setPreview({ chats: Object.keys(imported.chats).length - Object.keys(state.chats).length, projects: Object.keys(imported.projects).length - Object.keys(state.projects).length });
+      setIncludeMemories(false);
+      setPreview({
+        chats: Object.keys(imported.chats).length - Object.keys(state.chats).length,
+        projects: Object.keys(imported.projects).length - Object.keys(state.projects).length,
+        memories: (imported.memories?.length ?? 0) - (state.memories?.length ?? 0),
+      });
       setError(''); setNotice('');
-    } catch (error) { setError(errorMessage(error)); setPreview(null); setIncoming(null); }
+    } catch (error) { importError(error); }
   }
   async function saveBackup() {
     try {
@@ -28,15 +40,25 @@ export function DataModal({ state, onImport, onClose }: { state: AppState; onImp
   }
   return <div className="modal-overlay" onClick={onClose}><div ref={ref} className="settings-modal-large" role="dialog" aria-modal="true" aria-label="Данные DabsteB (DB AI)" onClick={event => event.stopPropagation()}>
     <div className="settings-header"><h2>Данные DabsteB (DB AI)</h2><button className="icon-btn" aria-label="Закрыть данные" onClick={onClose}><X size={20}/></button></div>
-    <div className="settings-content"><p className="settings-help">Резервная копия содержит проекты, инструкции проектов, документы, чаты, вложения и источники. Ключи API в неё не входят. Максимальный размер копии — 200 МБ.</p>
+    <div className="settings-content"><p className="settings-help">Резервная копия содержит проекты, инструкции проектов, документы, чаты, вложения, источники и записи памяти. Ключи API из настроек в неё не входят. Максимальный размер копии — 200 МБ.</p>
       <div className="data-summary"><strong>{Object.keys(state.chats).length}</strong> чатов <strong>{Object.keys(state.projects).length}</strong> проектов</div>
       <button className="secondary-btn" onClick={() => void saveBackup()}><Download size={16}/>Экспортировать резервную копию</button>
       <h3>Восстановление</h3><p className="settings-help">Импорт добавляет копии чатов и проектов. Из истории старого DD преобразуются заголовки и завершённые пары текстовых сообщений.</p>
-      <input hidden ref={fileInput} type="file" accept="application/json,.json" onChange={event => { const file = event.target.files?.[0]; if (file) { if (file.size > MAX_BACKUP_BYTES) setError('Файл больше 200 МБ.'); else void file.text().then(prepare).catch(error => setError(errorMessage(error))); } event.target.value = ''; }}/>
-      <button className="secondary-btn" onClick={() => { if (!isTauri()) fileInput.current?.click(); else void readBackupFile().then(json => { if (json) prepare(json); }).catch(error => setError(errorMessage(error))); }}><Upload size={16}/>Выбрать резервную копию</button>
-      {preview && <div className="import-preview">{preview.chats || preview.projects
-        ? <><p>Добавить {preview.chats} чатов и {preview.projects} проектов?</p><button className="btn-primary" onClick={() => { if (incoming) { onImport(importWorkspace(incoming, state)); setPreview(null); setIncoming(null); setNotice('Данные импортированы.'); } }}>Импортировать</button></>
-        : <p role="status">В этом файле нет новых чатов или проектов для импорта.</p>}</div>}
+      <input hidden ref={fileInput} type="file" accept="application/json,.json" onChange={event => { const file = event.target.files?.[0]; if (file) { if (file.size > MAX_BACKUP_BYTES) importError('Файл больше 200 МБ.'); else void file.text().then(prepare).catch(importError); } event.target.value = ''; }}/>
+      <button className="secondary-btn" onClick={() => { if (!isTauri()) fileInput.current?.click(); else void readBackupFile().then(json => { if (json !== null) prepare(json); }).catch(importError); }}><Upload size={16}/>Выбрать резервную копию</button>
+      {preview && <div className="import-preview">{preview.chats || preview.projects || preview.memories
+        ? <>
+          {(preview.chats > 0 || preview.projects > 0) && <p>Добавить {preview.chats} чатов и {preview.projects} проектов?</p>}
+          {preview.memories > 0 && <label><input type="checkbox" checked={includeMemories} onChange={event => setIncludeMemories(event.target.checked)}/>Добавить записи памяти ({preview.memories})</label>}
+          <button className="btn-primary" disabled={!preview.chats && !preview.projects && !includeMemories} onClick={() => {
+            if (!incoming) return;
+            onImport(importWorkspace(incoming, state, { includeMemories }));
+            setPreview(null);
+            setIncoming(null);
+            setNotice('Данные импортированы.');
+          }}>Импортировать</button>
+        </>
+        : <p role="status">Нет новых чатов, проектов или записей памяти для импорта. В памяти доступно до 300 записей.</p>}</div>}
       {notice && <p role="status" className="success-text">{notice}</p>}{error && <p role="alert" className="inline-error">{error}</p>}
     </div>
   </div></div>;

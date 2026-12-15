@@ -39,12 +39,22 @@ try {
 const logPath=path.join(logDir,'launcher.log'),log=createWriteStream(logPath,{flags:'w'});
 const env={...process.env,PATH:path.join(process.env.USERPROFILE||'','.cargo','bin')+';'+(process.env.PATH||'')};
 function print(text){process.stdout.write(text+'\n');log.write(text+'\n');}
-function run(file,args,timeout=0){return new Promise(resolve=>{let output='';const child=spawn(file,args,{cwd:root,env,windowsHide:true,stdio:['ignore','pipe','pipe']});let timer;if(timeout)timer=setTimeout(()=>child.kill(),timeout);for(const stream of [child.stdout,child.stderr])stream.on('data',data=>{const text=data.toString();output+=text;process.stdout.write(text);log.write(text);});child.on('error',error=>print(error.message));child.on('close',code=>{clearTimeout(timer);resolve({code,output});});});}
+function run(file,args,timeout=0){
+ return new Promise(resolve=>{
+   const child=spawn(file,args,{cwd:root,env,windowsHide:true,stdio:['ignore','pipe','pipe']});
+   const timer=timeout?setTimeout(()=>child.kill(),timeout):undefined;
+   for(const stream of [child.stdout,child.stderr]){
+     stream.pipe(process.stdout,{end:false});
+     stream.pipe(log,{end:false});
+   }
+   child.on('error',error=>print(error.message));
+   child.on('close',code=>{clearTimeout(timer);resolve({code});});
+ });
+}
 async function prepareSearch(){
- const info=await run('docker.exe',['info','--format','{{.ServerVersion}}'],5000);
- if(info.code!==0){print('Starting Docker Desktop. Local search is optional for app startup.');await run('docker.exe',['desktop','start'],15000);}
- const inspect=await run('docker.exe',['container','inspect','--format','{{.Name}}','searxng'],5000);
- await run('docker.exe',inspect.code===0?['start','searxng']:['compose','up','-d','searxng'],15000);
+ if(!existsSync(path.join(root,'searxng-config','settings.yml')))return;
+ const result=await run('docker.exe',['compose','up','-d','searxng'],15000);
+ if(result.code!==0)print('Optional SearXNG startup failed. Check Docker Desktop and searxng-config/settings.yml.');
 }
 async function main(){
  print('DabsteB (DB AI) launcher');print('Project: '+root);print('Log: '+logPath);

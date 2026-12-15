@@ -1,5 +1,6 @@
 import {beforeEach,expect,it,vi} from 'vitest';
-import {chatToolDefinitions,executeChatTool,type ChatToolRuntime} from './chat-tools';
+import {chatToolDefinitions,executeChatTool,preparePythonTools,type ChatToolRuntime} from './chat-tools';
+import {invoke} from '@tauri-apps/api/core';
 import {DEFAULT_SETTINGS} from './types';
 import {executeTool} from './tools';
 import {resolveFilePath} from './native';
@@ -8,6 +9,7 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 vi.mock('./tools',()=>({executeTool:vi.fn()}));
 vi.mock('./native',()=>({resolveFilePath:vi.fn()}));
+vi.mock('@tauri-apps/api/core',()=>({invoke:vi.fn()}));
 function setup():ChatToolRuntime {
   const settings=structuredClone(DEFAULT_SETTINGS);
   return {settings:()=>settings,directory:'Z:\\test',signal:new AbortController().signal,mode:'chat',regenerate:false,searchEnabled:true,command:vi.fn(async()=>({ok:true,text:'native output'})),createFile:vi.fn(async()=>({ok:true,text:'native file receipt'}))};
@@ -32,11 +34,46 @@ it('validates and dispatches Python separately from the shell',async()=>{
   const runtime=setup();
   runtime.groups=new Set(['files','discovery']);
   runtime.python=vi.fn(async()=>({ok:true,text:'42'}));
+  vi.mocked(invoke).mockResolvedValue(['standard','data']);
+  await preparePythonTools(runtime);
   expect(chatToolDefinitions(runtime).map(tool=>tool.function.name)).toContain('run_python');
   await expect(executeChatTool('run_python',{code:'print(42)',timeout:100},runtime)).rejects.toThrow();
   await expect(executeChatTool('run_python',{code:'print(42)',environment:'data'},runtime)).resolves.toEqual({ok:true,text:'42'});
   expect(runtime.python).toHaveBeenCalledExactlyOnceWith({code:'print(42)',inputs:[],outputs:[],timeout:45,environment:'data'});
   expect(runtime.command).not.toHaveBeenCalled();
+});
+it('advertises only the installed image on file discovery and rejects missing data before approval',async()=>{
+  const runtime=setup();
+  runtime.groups=new Set(['discovery']);
+  runtime.python=vi.fn();
+  vi.mocked(invoke).mockResolvedValue(['standard']);
+  await preparePythonTools(runtime);
+  expect(invoke).not.toHaveBeenCalled();
+  const discovered=await executeChatTool('discover_tools',{group:'files'},runtime);
+  expect(invoke).toHaveBeenCalledExactlyOnceWith('code_python_environments');
+  expect(discovered.text).toContain('run_python');
+  expect(discovered.text).not.toContain('openpyxl');
+  const tool=chatToolDefinitions(runtime).find(tool=>tool.function.name==='run_python');
+  expect(tool?.function.parameters).toMatchObject({properties:{environment:{enum:['standard']}}});
+  await expect(executeChatTool('run_python',{code:'print(42)',environment:'data'},runtime)).rejects.toThrow('dd-execution:3');
+  expect(runtime.python).not.toHaveBeenCalled();
+});
+it('does not advertise Python when Docker is unavailable',async()=>{
+  const runtime=setup();
+  runtime.python=vi.fn();
+  vi.mocked(invoke).mockRejectedValue(new Error('offline'));
+  await preparePythonTools(runtime);
+  expect(chatToolDefinitions(runtime).map(tool=>tool.function.name)).not.toContain('run_python');
+  await expect(executeChatTool('run_python',{code:'print(42)'},runtime)).rejects.toThrow('Docker Desktop');
+  expect(runtime.python).not.toHaveBeenCalled();
+});
+it('can use an installed data image without a separate standard tag',async()=>{
+  const runtime=setup();
+  runtime.python=vi.fn(async()=>({ok:true,text:'42'}));
+  vi.mocked(invoke).mockResolvedValue(['data']);
+  await preparePythonTools(runtime);
+  await executeChatTool('run_python',{code:'print(42)'},runtime);
+  expect(runtime.python).toHaveBeenCalledWith(expect.objectContaining({environment:'data'}));
 });
 it('reads the persisted UTF-8 output without starting a second Docker job',async()=>{
   const runtime=setup();

@@ -19,8 +19,8 @@ beforeEach(() => {
   vi.mocked(native.codePrepareCommand).mockImplementation(async (root,command,shell,scope,timeout)=>({id:'ticket',root,command,shell,scope,timeout,needsApproval:true,approved:false}));
 });
 afterEach(cleanup);
-function start(session?: CodingSession, root: string | null = 'C:\\fixture') {
-  const props = { root, name: 'Fixture', session, model: { endpoint: 'https://example.test/chat', model: 'test' }, needsKey: false, instructions: '', onSessionChange: vi.fn(), onChooseFolder: vi.fn().mockResolvedValue(undefined), onToChat: vi.fn(), onSettings: vi.fn(), onClose: vi.fn() };
+function start(session?: CodingSession, root: string | null = 'C:\\fixture', needsKey = false) {
+  const props = { root, name: 'Fixture', session, model: { endpoint: 'https://example.test/chat', model: 'test' }, needsKey, instructions: '', onSessionChange: vi.fn(), onChooseFolder: vi.fn().mockResolvedValue(undefined), onToChat: vi.fn(), onSettings: vi.fn(), onClose: vi.fn() };
   render(<CodingWorkbench {...props}/>); return { user: userEvent.setup(), props };
 }
 async function editFile(user: ReturnType<typeof userEvent.setup>) {
@@ -101,8 +101,95 @@ describe('coding workspace review and execution boundaries', () => {
   it('shows unsaved edits before closing and can preserve them as a proposal', async () => {
     const { user, props } = start(); await editFile(user); await user.click(screen.getByRole('button', { name: 'Закрыть dabsteb code' }));
     expect(props.onClose).not.toHaveBeenCalled(); await user.click(screen.getByRole('button', { name: 'Сохранить как предложение' }));
-    await user.click(screen.getByRole('button', { name: 'Закрыть dabsteb code' })); expect(props.onClose).toHaveBeenCalled();
+    expect(props.onClose).toHaveBeenCalledTimes(1);
     expect(props.onSessionChange.mock.calls.at(-1)![0].pending[0].after).toBe('new');
+  });
+  it('guards the settings transition and resumes it after preserving the draft', async () => {
+    const { user, props } = start(undefined, 'C:\\fixture', true);
+    await editFile(user);
+    await user.click(screen.getByText('Добавить API-ключ'));
+    expect(props.onSettings).not.toHaveBeenCalled();
+    await user.click(screen.getByText('Продолжить работу'));
+    expect(screen.getByLabelText('Код a.ts')).toHaveProperty('value', 'new');
+    await user.click(screen.getByText('Добавить API-ключ'));
+    await user.click(screen.getByText('Сохранить как предложение'));
+    expect(props.onSessionChange.mock.calls.at(-1)?.[0].pending).toEqual([{path:'a.ts', before:'old', after:'new'}]);
+    expect(props.onSettings).toHaveBeenCalledTimes(1);
+    expect(native.codeApply).not.toHaveBeenCalled();
+  });
+  it('guards both the code and terminal handoff to chat', async () => {
+    const { user, props } = start({ ...emptyCodingSession('C:\\fixture'),
+      lastRun: { stdout:'result', stderr:'', code:0, status:'completed', truncated:false, elapsedMs:1 } });
+    await editFile(user);
+    await user.click(screen.getByText('Контекст в чат'));
+    expect(props.onToChat).not.toHaveBeenCalled();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    await user.click(screen.getByText('Терминал'));
+    await user.click(screen.getByText('Результат в чат'));
+    expect(props.onToChat).not.toHaveBeenCalled();
+    await user.click(screen.getByText('Закрыть без черновиков'));
+    expect(props.onToChat).toHaveBeenCalledWith(expect.anything(), [expect.objectContaining({ text:'result' })]);
+  });
+  it('does not re-stage rejected text when reviewing another file', async () => {
+    const {user, props} = start();
+    await editFile(user);
+    await user.click(screen.getByText('Просмотреть правки'));
+    await user.click(screen.getByText('Отклонить'));
+    await user.click(screen.getByText('Файлы'));
+    expect(screen.getByLabelText('Код a.ts')).toHaveProperty('value','old');
+    await user.type(screen.getByLabelText('Путь нового файла'), 'b.ts');
+    await user.click(screen.getByText('Новый файл'));
+    await user.click(screen.getByText('Просмотреть правки'));
+    expect(props.onSessionChange.mock.calls.at(-1)?.[0].pending).toEqual([{path:'b.ts', before:null, after:''}]);
+    expect(screen.getByText('Применить выбранные (1)')).toBeTruthy();
+  });
+  it('removes pending and selected new files when resetting the draft', async () => {
+    const {user, props} = start({...emptyCodingSession('C:\\fixture'), selectedPaths:['new.ts'],
+      pending: [{path:'new.ts', before:null, after:'new'}]});
+    await screen.findByLabelText('Код new.ts');
+    await user.click(screen.getByText('Сбросить черновик'));
+    expect(props.onSessionChange.mock.calls.at(-1)?.[0]).toMatchObject({pending:[],selectedPaths:[]});
+    expect(screen.queryByLabelText('Код new.ts')).toBeNull();
+  });
+  it('does not resurrect a reset draft when reopening the saved session', async () => {
+    const {user, props} = start();
+    await editFile(user);
+    await user.click(screen.getByText('Просмотреть правки'));
+    await user.click(screen.getByText('Файлы'));
+    await user.click(screen.getByText('Сбросить черновик'));
+    const session = props.onSessionChange.mock.calls.at(-1)?.[0];
+    expect(session).toMatchObject({pending:[],selectedPaths:['a.ts']});
+    cleanup();
+    start(session);
+    expect(await screen.findByLabelText('Код a.ts')).toHaveProperty('value','old');
+  });
+  it('retains newer unstaged editor text when rejecting an older proposal', async () => {
+    const { user, props } = start();
+    await editFile(user);
+    await user.click(screen.getByText('Просмотреть правки'));
+    await user.click(screen.getByText('Файлы'));
+    fireEvent.change(screen.getByLabelText('Код a.ts'), {target:{value:'newer'}});
+    await user.click(screen.getByRole('button',{name:/^Правки/}));
+    await user.click(screen.getByText('Отклонить'));
+    await user.click(screen.getByText('Файлы'));
+    expect(screen.getByLabelText('Код a.ts')).toHaveProperty('value','newer');
+    expect(props.onSessionChange.mock.calls.at(-1)?.[0].pending).toEqual([]);
+  });
+  it('marks truncated Git output and accepts a relative path filter', async () => {
+    const empty = {text:'', truncated:false};
+    vi.mocked(native.codeGit)
+      .mockResolvedValueOnce({status:empty,unstaged:{text:'partial',truncated:true},staged:empty})
+      .mockResolvedValueOnce({status:empty,unstaged:{text:'full',truncated:false},staged:empty});
+    const {user} = start();
+    await user.click(screen.getByText('Git'));
+    await user.click(screen.getByText('Обновить Git'));
+    expect(await screen.findByRole('alert')).toHaveProperty('textContent',expect.stringContaining('1 МиБ'));
+    await user.type(screen.getByLabelText('Путь для Git'),'src/a.ts');
+    await user.click(screen.getByText('Обновить Git'));
+    await screen.findByText('full');
+    expect(native.codeGit).toHaveBeenLastCalledWith('C:\\fixture','src/a.ts');
+    expect(screen.queryByRole('alert')).toBeNull();
   });
   it('runs terminal presets only after explicit launch and supports stop', async () => {
     vi.mocked(native.codeRun).mockImplementation(async (_root, _id, _text, _timeout, output) => { output({ stream: 'stdout', text: 'running' }); return new Promise(() => {}); });

@@ -2,26 +2,30 @@ import {parse} from 'parse5';
 import type {Attachment} from './providers/openai-compatible';
 
 export interface DocumentFragment {id:string;kind:'heading'|'paragraph'|'table'|'list';text:string;page?:number}
-export interface AttachedDocument {version:1;id:string;format:string;characters:number;pages?:number;fragments:DocumentFragment[];warnings:string[]}
+export interface AttachedDocument {version:1;id:string;format:string;characters:number;pages?:number;fragments:DocumentFragment[];warnings:string[];verbatim?:true}
 export const DOCUMENT_LIMIT=500_000;
 const FRAGMENT_LIMIT=4000;
 const MAX_FRAGMENTS=2500;
 
-export function makeDocument(name:string,format:string,blocks:Omit<DocumentFragment,'id'>[],pages?:number):AttachedDocument {
+export function makeDocument(name:string,format:string,blocks:Omit<DocumentFragment,'id'>[],pages?:number,verbatim=false):AttachedDocument {
   const id='doc_'+crypto.randomUUID();
   const fragments:DocumentFragment[]=[];
   let size=0;
   const warnings:string[]=[];
   outer:for(const block of blocks){
-    const text=block.text.replace(/\u0000/g,'').trim();
-    for(let at=0;at<text.length;at+=FRAGMENT_LIMIT){
+    const text=verbatim?block.text:block.text.replace(/\u0000/g,'').trim();
+    for(let at=0;at<text.length;){
       if(fragments.length>=MAX_FRAGMENTS){warnings.push(`«${name}»: извлечение ограничено ${MAX_FRAGMENTS} фрагментами. Остальная часть не прочитана.`);break outer;}
-      if(size>=DOCUMENT_LIMIT){warnings.push(`«${name}»: извлечение ограничено ${DOCUMENT_LIMIT} символами. Остальная часть не прочитана.`);break outer;}
-      const part=text.slice(at,Math.min(at+FRAGMENT_LIMIT,at+DOCUMENT_LIMIT-size));
+      let end=Math.min(text.length,at+FRAGMENT_LIMIT,at+DOCUMENT_LIMIT-size);
+      // Don't split a Unicode code point across two tool results.
+      if(end>at&&end<text.length&&/[\uD800-\uDBFF]/.test(text[end-1]))end--;
+      if(end===at){warnings.push(`«${name}»: извлечение ограничено ${DOCUMENT_LIMIT} символами. Остальная часть не прочитана.`);break outer;}
+      const part=text.slice(at,end);
       fragments.push({...block,id:`${id}:${fragments.length+1}`,text:part});size+=part.length;
+      at=end;
     }
   }
-  return {version:1,id,format,characters:size,pages,fragments,warnings};
+  return {version:1,id,format,characters:size,pages,fragments,warnings,...(verbatim?{verbatim:true}:{})};
 }
 
 export function restoreDocument(value:unknown):AttachedDocument|undefined{
@@ -39,7 +43,7 @@ export function restoreDocument(value:unknown):AttachedDocument|undefined{
   }
   if(fragments.length<value.fragments.length)warnings.push('Восстановленное вложение ограничено по объёму; часть текста не прочитана.');
   const pages=typeof value.pages==='number'&&Number.isSafeInteger(value.pages)&&value.pages>0&&value.pages<=1000000?value.pages:undefined;
-  return {version:1,id:value.id,format:value.format,characters:size,...(pages?{pages}:{}),fragments,warnings:warnings.slice(-30)};
+  return {version:1,id:value.id,format:value.format,characters:size,...(pages?{pages}:{}),fragments,warnings:warnings.slice(-30),...(value.verbatim===true?{verbatim:true}:{})};
 }
 
 // DOCX HTML is parsed as data. No HTML from a document is mounted in the app.
@@ -58,7 +62,15 @@ export function htmlDocumentBlocks(html:string):Omit<DocumentFragment,'id'>[]{
   walk(root as Node);return blocks;
 }
 
-export function attachmentId(file:Attachment,index:number):string{return file.document?.id||`attachment_${index+1}`;}
+// Older answers reference attachment_N by position across the whole chat.
+// Retain those links on migration and allocate new IDs only once, on admission.
+export function identifyAttachments(files:Attachment[],legacyOffset?:number):Attachment[]{
+  return files.map((file,index)=>{
+    if(file.document||file.id&&/^attachment_[\w-]{1,60}$/.test(file.id))return file;
+    return {...file,id:'attachment_'+(legacyOffset===undefined?crypto.randomUUID():legacyOffset+index+1)};
+  });
+}
+export function attachmentId(file:Attachment,index:number):string{return file.document?.id||file.id||`attachment_${index+1}`;}
 export function attachmentContext(files:Attachment[],budget=24_000):string {
   const share=Math.max(400,Math.floor(budget/Math.max(1,files.length)));
   return files.map((file,index)=>{
@@ -68,6 +80,10 @@ export function attachmentContext(files:Attachment[],budget=24_000):string {
     if(file.dataUrl)return `${heading}\nИзображение. Текст OCR не извлекался; анализ изображения доступен только зрительной модели.`;
     const doc=file.document;
     if(!doc){const source=file.text||'';return `${heading}\n${source.slice(0,share)}${source.length>share?'\n[Передано начало. Полный текст доступен через read_attachment.]':''}`;}
+    if(doc.verbatim){
+      const source=file.text??doc.fragments.map(f=>f.text).join('');
+      return [heading,...doc.warnings,source.slice(0,share),...(source.length>share?['[Передано начало. Остальные фрагменты доступны через read_attachment.]']:[])].join('\n');
+    }
     let remaining=share;
     const snippets:string[]=[];
     for(const fragment of doc.fragments){

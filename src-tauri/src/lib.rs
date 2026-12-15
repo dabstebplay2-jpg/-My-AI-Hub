@@ -27,7 +27,6 @@ pub fn run() {
     builder
         .manage(coding_runtime)
         .manage(shutdown::Shutdown::default())
-        .manage(poll_http::PollHttp::default())
         .setup(|app| {
             let mode=access::initial_access_mode(app.handle());
             if let Ok(mut state)=app.state::<CodingRuntime>().access.lock() { state.mode=mode; }
@@ -40,12 +39,12 @@ pub fn run() {
             workspace::code_rules, workspace::code_apply, workspace::code_restore, workspace::code_checkpoints,
             processes::code_run, processes::code_cancel, processes::code_git,
             access::code_access_status, access::code_set_access, access::code_prepare_command, access::code_approve_command,
-            python_tool::code_prepare_python,
+            python_tool::code_prepare_python, processes::code_python_environments,
             credentials::credential_read, credentials::credential_write,
             files::chat_prepare_file, files::chat_write_file,
             public_web::web_fetch_public, public_web::web_cancel,
             shutdown::runtime_exit_pending, shutdown::runtime_drain, shutdown::runtime_exit_finished,
-            poll_http::background_http_reserve, poll_http::background_http_send, poll_http::background_http_cancel,
+            #[cfg(windows)] shutdown::runtime_request_exit,
             #[cfg(all(windows, debug_assertions))] real_model_scope::real_model_scope_info,
             #[cfg(all(windows, debug_assertions))] real_model_scope::real_model_list,
             #[cfg(all(windows, debug_assertions))] real_model_scope::real_model_read,
@@ -68,7 +67,6 @@ mod access;
 mod files;
 mod public_web;
 mod shutdown;
-mod poll_http;
 #[cfg(windows)]
 pub mod real_model_files;
 #[cfg(windows)]

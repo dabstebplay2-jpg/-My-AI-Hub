@@ -28,7 +28,17 @@ export function ArtifactPanel({ artifacts, fallback, preferredId, onEdit, onClos
   const binary=artifact?.binary;
   const content = mode==='edit'&&artifact?drafts[artifact.id]??artifact.content:artifact?.content ?? fallback;
   const unsaved=artifact&&content!==artifact.content;
-  const save=()=>{if(artifact){onEdit(artifact.id,content);setMode('preview');}};
+  function commit(value:string|null) {
+    if(!artifact)return;
+    onEdit(artifact.id,value);
+    setDrafts(previous=>{
+      const next={...previous};
+      delete next[artifact.id];
+      return next;
+    });
+    setMode('preview');
+  }
+  const save=()=>commit(content);
   let ui:UIDocument|null=null;
   if(artifact?.language==='dabsteb-ui')try{ui=parseUIJSON(content);}catch{/* Show the original source when validation fails. */}
   const html = artifact?.language === 'html';
@@ -44,9 +54,9 @@ export function ArtifactPanel({ artifacts, fallback, preferredId, onEdit, onClos
     </div></div>
     {artifacts.length > 0 && <select className="artifact-selector" aria-label="Выбрать артефакт" value={artifact?.id || ''} onChange={event => { setSelected(event.target.value); setMode('preview'); }}>{artifacts.map(item => <option value={item.id} key={item.id}>Ответ {item.messageIndex + 1} · {item.name}</option>)}</select>}
     {binary===undefined&&<div className="tab-bar"><button className={mode === 'preview' ? 'selected' : ''} onClick={() => setMode('preview')}>Просмотр</button><button className={mode === 'source' ? 'selected' : ''} onClick={() => setMode('source')}>Исходник</button>{artifact && <button className={mode === 'edit' ? 'selected' : ''} onClick={() => setMode('edit')}>Редактор</button>}
-      {artifact && <button className="artifact-reset" title="Вернуть исходный ответ" onClick={() => onEdit(artifact.id, null)}><RotateCcw size={13}/></button>}
+      {artifact && <button className="artifact-reset" title="Вернуть исходный ответ" onClick={() => commit(null)}><RotateCcw size={13}/></button>}
     </div>}
-    {artifact&&versions[artifact.id]?.length>0&&<div className="artifact-history"><select aria-label="История изменений артефакта" value="" onChange={event=>{const version=versions[artifact.id][Number(event.target.value)];if(version){onEdit(artifact.id,version.content);setMode('preview');}}}><option value="" disabled>Восстановить сохранённую версию…</option>{versions[artifact.id].map((version,i)=><option key={i} value={i}>{new Date(version.timestamp).toLocaleString('ru-RU')} · версия {i+1}</option>)}</select></div>}
+    {artifact&&versions[artifact.id]?.length>0&&<div className="artifact-history"><select aria-label="История изменений артефакта" value="" onChange={event=>{const version=versions[artifact.id][Number(event.target.value)];if(version)commit(version.content);}}><option value="" disabled>Восстановить сохранённую версию…</option>{versions[artifact.id].map((version,i)=><option key={i} value={i}>{new Date(version.timestamp).toLocaleString('ru-RU')} · версия {i+1}</option>)}</select></div>}
     {error && <div className="inline-error" role="alert">{error}</div>}
     {binary!==undefined?<div className="artifact-body"><p>{artifact!.name}</p><p>Файл создан Python. Его можно сохранить на диск.</p></div>
       : mode === 'edit' && artifact ? <><textarea className="artifact-editor" aria-label="Редактор артефакта" spellCheck={false} value={content} onChange={event => setDrafts(previous=>({...previous,[artifact.id]:event.target.value}))} onKeyDown={event=>{if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='s'){event.preventDefault();save();}}}/><div className="artifact-save-bar"><button className="btn-primary" onClick={save}>Сохранить изменения</button><span>{unsaved?'Есть несохранённые изменения':'Все изменения сохранены'} · Ctrl S</span></div></>
